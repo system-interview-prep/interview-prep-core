@@ -674,9 +674,13 @@ def score(monkeypatch):
     async def grade(db, session_id, engine=None):
         graded.append(session_id)
 
+    from src.modules.interviews.question_bank import suggestions
+
     monkeypatch.setattr(graph_runtime, "get_session_evaluation", get_eval)
     monkeypatch.setattr(graph_runtime, "evaluate_closed_session", grade)
-    monkeypatch.setattr(graph_runtime, "enqueue_session_question_suggestions", lambda sid: True)
+    # ``score`` hands the aftermath to jobs/evaluation_job.after_report, which
+    # imports these lazily: patch them at their source.
+    monkeypatch.setattr(suggestions, "enqueue_session_question_suggestions", lambda sid: True)
     monkeypatch.setattr(cm, "enabled", lambda: "readwrite")
     inline: list[str] = []
 

@@ -11,6 +11,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.modules.interviews.jobs.evaluation_job import schedule_evaluation
+
 
 class TurnStateError(RuntimeError):
     pass
@@ -228,6 +230,7 @@ async def complete_text_runtime(
         {"session_id": session_row["id"]},
     )
     await db.commit()
+    await schedule_evaluation(db, str(session_row["id"]), reason="completed")
     return {
         **runtime,
         "sessionStatus": "CLOSED",

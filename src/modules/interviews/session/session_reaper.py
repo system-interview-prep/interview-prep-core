@@ -9,14 +9,21 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.trace_logging import trace_event
-from src.modules.interviews.core.session_policy.demo_mode import DEMO_DURATION_MINUTES, DEMO_OVERTIME_GRACE_SECONDS
+from src.modules.interviews.core.session_policy.demo_mode import (
+    DEMO_DURATION_MINUTES,
+    DEMO_OVERTIME_GRACE_SECONDS,
+)
+from src.modules.interviews.jobs.evaluation_job import schedule_evaluation
 
 logger = logging.getLogger(__name__)
 
 # A candidate who left the room and stays away this long has abandoned the
 # interview: voice/video rooms are marked by the agent, chat rooms by the page
 # ("left" on close, a heartbeat every minute while open; cleared on return).
-CANDIDATE_LEFT_GRACE_MINUTES = 5
+# While they are away the room is frozen (no AI cost) and the interview clock
+# stands still (session/candidate_presence.py); past this, the room is closed
+# as CANDIDATE_LEFT and graded like any other closed session.
+CANDIDATE_LEFT_GRACE_MINUTES = 10
 
 
 async def reap_abandoned_sessions(session_factory: async_sessionmaker[AsyncSession]) -> int:
@@ -77,6 +84,11 @@ async def reap_abandoned_sessions(session_factory: async_sessionmaker[AsyncSessi
         await db.commit()
     if closed:
         trace_event("interviewer", "abandoned_sessions_reaped", count=len(closed))
+        # Nobody will open the report page for a session closed this way, so
+        # grading is queued here; a session with no answers is settled at once.
+        async with session_factory() as db:
+            for session_id in closed:
+                await schedule_evaluation(db, session_id, reason="reaped")
     return len(closed)
 
 

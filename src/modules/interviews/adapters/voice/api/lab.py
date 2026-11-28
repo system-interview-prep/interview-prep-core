@@ -27,6 +27,7 @@ from src.modules.ai.budget import budget_scope
 from src.modules.interviews.admin import interviewer_playbook
 from src.modules.interviews.realtime.anticipation.validator import PreviewKey, validate_preview
 from src.modules.interviews.session import preview_authority
+from src.modules.interviews.session.candidate_presence import candidate_left, candidate_returned
 from src.modules.interviews.realtime.events import VOICE_EVENTS, sanitize_fields
 from src.modules.interviews.vision.repository import save_vision_assessment, validate_summary
 from src.modules.interviews.api.rate_limit import interview_rate_limiter
@@ -590,19 +591,18 @@ async def preview_livekit_runtime_answer(
 
 
 async def _set_candidate_left(db: AsyncSession, session_id: str, *, left: bool) -> bool:
-    """Mark (or clear) that the candidate left the room; the reaper closes it as CANDIDATE_LEFT later."""
-    sql = (
-        "UPDATE interview_sessions SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), "
-        "'{candidate_left_at}', to_jsonb(now()::text)), updated_at = now() "
-        "WHERE id = :sid AND status = 'OPEN' AND metadata->>'candidate_left_at' IS NULL"
-        if left
-        else "UPDATE interview_sessions SET metadata = metadata - 'candidate_left_at' "
-        "WHERE id = :sid AND metadata->>'candidate_left_at' IS NOT NULL"
-    )
+    """Mark (or clear) that the candidate left the room; the reaper closes it as CANDIDATE_LEFT later.
+
+    Clearing the mark also resumes the interview clock, which stood still
+    while they were away (session/candidate_presence.py).
+    """
     try:
-        result = await db.execute(text(sql), {"sid": session_id})
+        if left:
+            marked = await candidate_left(db, session_id)
+        else:
+            marked = (await candidate_returned(db, session_id, heartbeat=False)) is not None
         await db.commit()
-        return bool(result.rowcount)
+        return marked
     except Exception:  # noqa: BLE001 - never fail the room over this marker
         await db.rollback()
         return False

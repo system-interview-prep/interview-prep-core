@@ -148,6 +148,10 @@ async def load_health(db: AsyncSession, *, days: int = 7) -> dict[str, Any]:
         SELECT COUNT(*) FILTER (WHERE status = 'DONE') AS done,
                COUNT(*) FILTER (WHERE status = 'FAILED') AS failed,
                COUNT(*) FILTER (WHERE status = 'PROCESSING') AS processing,
+               COUNT(*) FILTER (WHERE status = 'QUEUED') AS queued,
+               COUNT(*) FILTER (WHERE status = 'QUEUED' AND updated_at < now() - interval '5 minutes')
+                 AS queued_stale,
+               COUNT(*) FILTER (WHERE status = 'NOT_GRADABLE') AS not_gradable,
                COUNT(*) FILTER (WHERE attempt_count > 1) AS retried,
                COUNT(*) AS total
         FROM interview_evaluation_jobs WHERE updated_at >= :since
@@ -160,6 +164,8 @@ async def load_health(db: AsyncSession, *, days: int = 7) -> dict[str, Any]:
         SELECT s.id, s.status, s.started_at, s.updated_at, u.email AS candidate_email, j.title AS job_title,
                CASE
                  WHEN ej.status = 'PROCESSING' AND ej.lease_until < now() THEN 'evaluation_lease_expired'
+                 WHEN ej.status = 'QUEUED' AND ej.updated_at < now() - interval '5 minutes'
+                   THEN 'evaluation_not_picked_up'
                  WHEN ej.status = 'FAILED' AND NOT EXISTS (
                      SELECT 1 FROM interview_evaluations e WHERE e.session_id = s.id) THEN 'evaluation_failed'
                  WHEN p.status = 'DRAFT' AND p.updated_at < now() - interval '{PLAN_STUCK_MINUTES} minutes'

@@ -1,199 +1,187 @@
 # Kế hoạch: chấm điểm buổi phỏng vấn dưới nền (worker) và thông báo khi xong
 
-Trạng thái: **kế hoạch, chưa triển khai**. Nhánh đề xuất: `feat/background-evaluation`, tách từ `feat/vision-confidence`.
+Trạng thái: **đã triển khai bước 0–5 (28/11), chưa commit; còn bước 6 (chạy 6 kịch bản Docker thật)**. Code nằm trên working tree của `feat/vision-confidence` (cả hai repo); nhánh `feat/background-evaluation` sẽ tách khi commit. Migration `20261128_0047` đã chạy trên DB dev; service `worker-interview` đã được thêm vào `docker-compose.yml`.
+
+Thay đổi so với kế hoạch trong lúc làm:
+
+- Module job đặt ở `jobs/evaluation_job.py` (không phải `agents/evaluator/`) để giữ ranh giới import của `agents/`; thông báo ứng viên ở `agents/evaluator/report_notifications.py`.
+- Trạng thái job dùng bảng `interview_evaluation_jobs` với `attempt_count` được phép bằng 0 (job mới xếp hàng).
+- Reconciler chỉ đẩy lại job `FAILED` tạm thời khi `next_retry_at` đã quá 3 phút (retry của Celery bị mất), không đẩy lại job `attempts_exhausted` (đã `permanent`).
+- Phiên không bao giờ vào phỏng vấn (không có tin nhắn nào của ứng viên) thì không tạo job và không thông báo; trang kết quả đã giải thích "không khởi tạo được".
+- Admin "Chấm lại" chạy qua cùng `run_evaluation_job` (1 lần thử, kết quả và thông báo giống worker).
+
+Quyết định đã chốt (28/11):
+
+- Không có cờ bật/tắt. Chấm nền là hành vi cố định.
+- Worker Celery riêng `worker-interview`, queue `interview-evaluation`.
+- Trạng thái job lưu bằng migration trên bảng `interview_evaluation_jobs`; API phiên trả thêm `evaluationStatus`.
+- Lỗi do logic thì sửa ngay và chạy test (mục 2). Lỗi do yếu tố ngoài (LLM, mạng, DB) thì báo cả admin lẫn ứng viên.
+- Ứng viên thoát đột ngột (không bấm kết thúc, không hoàn thành): giữ phiên tối đa **10 phút** và đóng băng mọi chi phí AI; quá 10 phút thì tự đóng và chấm.
 
 ## 1. Vấn đề
 
-Hiện tại báo cáo chỉ được chấm khi **trang kết quả gọi `POST /sessions/{id}/evaluate`**. Request đó chạy đồng bộ, mất 30 s đến 3 phút (router.py:1327 → `graph/runtime.py` `score` → `evaluate_closed_session`). Ngoài ra admin có thể bấm chấm lại (`admin_actions.py:150`).
+Báo cáo chỉ được chấm khi **trang kết quả gọi `POST /sessions/{id}/evaluate`**, đồng bộ, 30 s đến 3 phút (router.py:1327 → `graph/runtime.py` `score` → `evaluate_closed_session`). Admin có thể chấm lại (`admin_actions.py:150`).
 
-Hệ quả:
+- Ứng viên đóng tab trong lúc chấm thì request vẫn chạy trên API; nếu lỗi, không ai biết, không thử lại.
+- Lỗi tạm thời (LLM quá tải, timeout) hiện thành "Bộ chấm điểm đang bận"; ứng viên phải tự bấm "Chấm lại".
+- Phiên do reaper đóng (ứng viên bỏ đi, hết giờ) không bao giờ được chấm trừ khi ứng viên mở lại trang kết quả.
+- `interview_evaluation_jobs` ghi `FAILED` nhưng chỉ admin thấy; không thử lại, không thông báo.
 
-- Ứng viên đóng tab trong lúc chấm thì request vẫn chạy trên API. Nếu nó lỗi, không ai biết và không có gì thử lại.
-- Lỗi tạm thời (LLM quá tải, timeout) được hiện thành màn "Bộ chấm điểm đang bận". Ứng viên phải tự bấm "Chấm lại".
-- Phiên bị đóng bởi reaper (ứng viên bỏ đi, hết giờ) sẽ không bao giờ được chấm, trừ khi ứng viên mở lại trang kết quả.
-- Bảng `interview_evaluation_jobs` có ghi `FAILED`, nhưng chỉ admin thấy. Không có cơ chế thử lại và không có thông báo.
+## 2. Rà soát các nguyên nhân chấm thất bại
 
-## 2. Mục tiêu và phạm vi
+Dữ liệu dev DB (bảng `interview_evaluation_jobs` và `interview_pipeline_events`) tới 28/11:
 
-**Mục tiêu**
+| Lỗi | Số lần | Nguyên nhân | Loại | Xử lý |
+|---|---|---|---|---|
+| `Không chấm được lượt 4 (SQL)` | 4 phiên chấm, 1 session | LLM trả `NO_ATTEMPT` với `points: []`, validator loại cả 3 vote | **logic** | **đã sửa** (`_no_attempt_as_missing`, test trong `test_checklist_grading.py`) |
+| `NoGradableTurnsError` | 3 sessions | lượt chuyên môn duy nhất bị grader gán `UNINTELLIGIBLE` (2 phiên 26/11 trước fix recheck; 1 phiên 27/11 bản STT thật sự nát, recheck vẫn UNINTELLIGIBLE) | dữ liệu | thành trạng thái kết thúc `NOT_GRADABLE` (mục 4), không phải lỗi; ứng viên được báo lý do, không có nút "Chấm lại" vô ích |
+| `chưa có lượt trả lời chuyên môn nào` | 1 | phiên chỉ có WARM_UP | dữ liệu | như trên, lý do `nothing_to_grade` |
 
-1. Mọi phiên `CLOSED` có câu trả lời chấm được sẽ được chấm trên worker, dù ứng viên còn ở trang hay không.
-2. Lỗi tạm thời được tự thử lại với backoff, có giới hạn số lần. Lỗi lặp lại được dừng hẳn và báo admin.
-3. Chấm xong thì có thông báo ở chuông thông báo của ứng viên, kèm link đến báo cáo. Nếu thất bại hẳn cũng có thông báo.
-4. Trang kết quả chỉ chờ (poll trạng thái), không tự gọi chấm. Nút "Chấm lại" vẫn còn.
+Rà code (`grading.py`, `rubric_grading.py`, `report.py`) tìm thêm lỗi lặp lại được:
 
-**Không làm trong đợt này**
-
-- Email hoặc push notification. Chỉ dùng thông báo trong app (bảng `notifications`).
-- Đổi logic chấm điểm.
-- Backfill các phiên cũ. Reconciler chỉ quét trong một cửa sổ ngắn (xem mục 5.4).
+| Điểm | Khi nào hỏng | Loại | Xử lý |
+|---|---|---|---|
+| Holistic: `"score" not in data` → `ValueError` ×2 → `graded=False` → fail cả báo cáo | grader trả `NO_ATTEMPT`/`UNINTELLIGIBLE` mà bỏ trống `score`; cùng prompt thì lần nào cũng bỏ | **logic** | **đã sửa**: `_holistic_score` đọc số dạng chuỗi ("8,5/10") và mặc định 0 cho hai trạng thái trên; 2 test mới trong `test_evaluation_engine.py` |
+| Holistic: `float(data["score"])` với chuỗi | grader trả `"8.5/10"` | logic | đã sửa cùng trên |
+| Checklist: key của grader không khớp `stable_key` | chưa thấy trong dữ liệu | — | không sửa; theo dõi qua `ChecklistOutputError` trong log |
+| LLM trả text không phải JSON | model/endpoint trục trặc | ngoài | thử lại có giới hạn rồi báo |
+| 401/403/400/404 từ provider | sai key, model không tồn tại | ngoài, vĩnh viễn | dừng ngay, báo admin + ứng viên |
+| 429/5xx/timeout/connection | provider quá tải | ngoài, tạm thời | backoff, hết lượt thì báo admin + ứng viên |
+| DB/broker mất kết nối | hạ tầng | ngoài, tạm thời | như trên |
+| Worker chết giữa chừng | hạ tầng | ngoài | Celery acks late, giao lại; reconciler nhặt job hết lease |
+| Tổng hợp báo cáo (recruiter_summary) lỗi | LLM | ngoài | đã có fallback văn bản, không fail |
+| Ràng buộc DB (`score` 0–10, unique turn) | — | — | điểm đã clamp; `results` keyed theo turn_id, không trùng |
 
 ## 3. Kiến trúc tổng quan
 
 ```
 phiên đóng ──► schedule_evaluation(sid) ──► job QUEUED (DB, commit) ──► send_task
- (chat / voice / reaper)                                                   │
+ (chat / voice / text / reaper)                                            │
                                                                            ▼
-                       Celery worker "interview" ──► run_evaluation_job(sid, attempt)
-                                                     ├─ evaluate_closed_session  (giữ nguyên)
-                                                     ├─ after_report: question suggestions + memory job
-                                                     ├─ DONE + notify_user "report_ready"  (cùng 1 transaction)
-                                                     ├─ lỗi tạm thời  → FAILED transient → self.retry(backoff)
-                                                     └─ lỗi vĩnh viễn → FAILED permanent → notify_user "report_failed" + admin
+                worker-interview ──► run_evaluation_job(sid, attempt)
+                                     ├─ evaluate_closed_session  (giữ nguyên)
+                                     ├─ after_report: question suggestions + memory job
+                                     ├─ DONE + notify_user "report_ready"       (cùng 1 transaction)
+                                     ├─ NOT_GRADABLE + notify_user "report_not_gradable"
+                                     ├─ lỗi tạm thời  → FAILED (transient) → self.retry(backoff)
+                                     └─ lỗi vĩnh viễn → FAILED (permanent) → notify_user "report_failed"
+                                                                             + admin (alert grading_failed có sẵn)
 
-reconciler (API, mỗi 60 s) ──► phiên CLOSED chưa có report/job, hoặc job kẹt ──► dispatch lại
+reconciler (API, mỗi 60 s) ──► phiên CLOSED chưa có job, hoặc job kẹt ──► dispatch lại
 trang kết quả ──► GET /evaluation (404) ──► GET /evaluation/status, poll 5 s ──► hiện báo cáo
 ```
 
-Làm theo đúng mẫu của job trích xuất memory, đã chạy thật trên RabbitMQ:
-
-- mỗi lần chuyển trạng thái là một câu SQL có guard;
-- ghi `QUEUED` và commit **trước** khi gọi `send_task`;
-- dùng advisory lock theo session;
-- Celery chạy với acks late và reject khi worker chết;
-- có reconciler định kỳ.
-
-Tham khảo [memory/extraction_job.py](memory/extraction_job.py) và [src/workers/tasks/interview_memory.py](../../workers/tasks/interview_memory.py).
+Theo mẫu job memory ([memory/extraction_job.py](memory/extraction_job.py), [workers/tasks/interview_memory.py](../../workers/tasks/interview_memory.py)): mỗi chuyển trạng thái là một câu SQL có guard; ghi `QUEUED` và commit **trước** `send_task`; advisory lock theo session; acks late; reconciler định kỳ.
 
 ## 4. Trạng thái job (PostgreSQL)
 
-Dùng lại bảng `interview_evaluation_jobs` thay vì lưu vào `metadata`, vì các màn admin đã đọc bảng này:
+Dùng lại `interview_evaluation_jobs` vì admin đã đọc bảng này (`admin_actions.py`, `pipeline_board.py`, `pipeline_health.py`, `pipeline_view.py`).
 
-- `admin_actions.py`
-- `pipeline_board.py`
-- `pipeline_health.py`
-- `pipeline_view.py`
-
-**Migration mới `0xxx_evaluation_job_background`:**
+**Migration `0xxx_evaluation_job_background`:**
 
 | Thay đổi | Mục đích |
 |---|---|
-| CHECK `status` thêm `'QUEUED'` | đã đẩy đi, chưa có worker nhận |
+| CHECK `status` thêm `'QUEUED'`, `'NOT_GRADABLE'` | đã đẩy đi chưa ai nhận; kết thúc không có báo cáo |
 | `permanent BOOLEAN NOT NULL DEFAULT false` | không thử lại nữa |
-| `failure_reason VARCHAR(32)` | `transient`, `grading_failed`, `nothing_to_grade`, `attempts_exhausted`, `dispatch_exhausted` |
+| `failure_reason VARCHAR(32)` | `transient`, `rejected`, `grading_failed`, `attempts_exhausted`, `dispatch_exhausted`, `nothing_to_grade`, `unreadable_transcript` |
 | `dispatch_count INTEGER NOT NULL DEFAULT 0` | giới hạn số lần reconciler đẩy lại |
-| `next_retry_at TIMESTAMPTZ NULL` | để trang kết quả hiện "thử lại lúc …" |
-| `notified_at TIMESTAMPTZ NULL` | dùng cho kiểm tra vận hành; khoá chống trùng thật nằm ở `dedupe_key` |
-| index `(status, updated_at)` | cho reconciler |
+| `next_retry_at TIMESTAMPTZ NULL` | trang kết quả hiện "thử lại lúc …" |
+| `notified_at TIMESTAMPTZ NULL` | kiểm tra vận hành; chống trùng thật nằm ở `dedupe_key` |
+| index `(status, updated_at)` | reconciler |
 
-`attempt_count` hiện có `CHECK > 0` và mặc định là 1. Khi đẩy job, `attempt_count` giữ nguyên; nó chỉ tăng khi claim, đúng như code hiện tại.
+`attempt_count` (`CHECK > 0`, mặc định 1) giữ nguyên nghĩa: chỉ tăng khi claim.
 
-**Các trạng thái và cách chuyển:**
+**Trạng thái báo cáo (`evaluationStatus`) trả về cho frontend**, suy ra từ job + bảng `interview_evaluations`:
 
-| Từ | Sang | Ai làm | Guard |
+| `evaluationStatus` | Nghĩa |
+|---|---|
+| `NONE` | phiên chưa đóng, hoặc chưa có job |
+| `PENDING` | job `QUEUED` hoặc `PROCESSING` |
+| `GRADED` | đã có report |
+| `FAILED` | job `FAILED`; kèm `permanent`, `nextRetryAt` |
+| `NOT_GRADABLE` | không có gì để chấm, hoặc toàn bộ bản chép không đọc được; kèm `reason` |
+
+Có mặt ở `GET /sessions/{id}/evaluation/status` (mới), `GET /sessions/{id}` và danh sách lịch sử (`_session_summaries`).
+
+**Chuyển trạng thái:**
+
+| Từ | Sang | Ai | Guard |
 |---|---|---|---|
-| (chưa có), `FAILED` không vĩnh viễn | `QUEUED` | `schedule_evaluation`, reconciler | không đè `DONE`; không hồi sinh job `permanent`, trừ khi là chấm lại thủ công |
-| `QUEUED`, `FAILED`, `PROCESSING` hết lease | `PROCESSING` | claim trong `evaluate_closed_session` (giữ nguyên câu `INSERT … ON CONFLICT`, thêm `QUEUED` vào WHERE) | lease 10 phút |
-| `PROCESSING` | `DONE` | `evaluate_closed_session` | cùng transaction ghi report và `notify_user` |
-| `PROCESSING` | `FAILED` (`permanent` true hoặc false) | worker | không đè `DONE` |
+| (chưa có), `FAILED` không vĩnh viễn | `QUEUED` | `schedule_evaluation`, reconciler | không đè `DONE`/`NOT_GRADABLE`; không hồi sinh `permanent` trừ chấm lại thủ công |
+| `QUEUED`, `FAILED`, `PROCESSING` hết lease | `PROCESSING` | claim trong `evaluate_closed_session` (thêm `QUEUED` vào WHERE) | lease 10 phút |
+| `PROCESSING` | `DONE` | `evaluate_closed_session` | cùng transaction với report và `notify_user` |
+| `PROCESSING` | `NOT_GRADABLE` | worker, khi `EvaluationServiceError`/`NoGradableTurnsError` | không đè `DONE` |
+| `PROCESSING` | `FAILED` | worker | không đè `DONE` |
 
-**Chấm lại thủ công** (ứng viên bấm nút, hoặc admin) được phép hồi sinh job `permanent`: đặt lại `permanent=false` và `dispatch_count=0`. Ứng viên bị giới hạn bởi `interview_rate_limiter` đang có.
+Chấm lại thủ công (ứng viên hoặc admin) được hồi sinh job `permanent` và `NOT_GRADABLE`: đặt lại `permanent=false`, `dispatch_count=0`. Ứng viên bị `interview_rate_limiter` giới hạn.
 
 ## 5. Backend
 
-### 5.1 Module mới `agents/evaluator/evaluation_job.py`
+### 5.1 `agents/evaluator/evaluation_job.py` (mới)
 
-Viết theo cấu trúc của `extraction_job.py`:
+- `mark_queued(db, sid, *, reason, manual=False)`: một UPSERT có guard rồi commit; `None` khi đã `DONE`/`NOT_GRADABLE`/`permanent` (trừ `manual`).
+- `enqueue_evaluation(sid) -> bool`: `send_task`; lỗi broker trả `False`.
+- `schedule_evaluation(db, sid, *, reason)`: kiểm tra có gì để chấm (5.2) → `mark_queued` → `enqueue`. Broker từ chối thì để reconciler lo, **không** chấm ngay trong request.
+- `run_evaluation_job(db, sid, *, attempt, max_attempts)`: gọi `evaluate_closed_session`, phân loại:
 
-- **`mark_queued(db, sid, *, reason, manual=False)`**: một câu UPSERT có guard, rồi commit. Trả `None` nếu job đã `DONE` hoặc đã `permanent` (khi không phải chấm lại thủ công).
-- **`enqueue_evaluation(sid) -> bool`**: gọi `celery_app.send_task(EVALUATE_TASK_NAME, …)`. Lỗi broker thì trả `False`.
-- **`schedule_evaluation(db, sid, *, reason)`**: kiểm tra phiên có gì để chấm (mục 5.2), gọi `mark_queued`, rồi `enqueue`. Nếu broker từ chối thì để reconciler xử lý, **không** chạy chấm ngay trong request.
-- **`run_evaluation_job(db, sid, *, attempt, max_attempts)`**: gọi `evaluate_closed_session` rồi phân loại lỗi:
+  | Lỗi | Kết quả |
+  |---|---|
+  | `EvaluationServiceError` "chưa có lượt trả lời chuyên môn", `NoGradableTurnsError` | `NOT_GRADABLE`, thông báo ứng viên lý do |
+  | `EvaluationGradingError("Báo cáo đang được tổng hợp")` (claim trả `None`) | `RETRY` sau 60 s, không ghi FAILED |
+  | `EvaluationGradingError` "Không chấm được lượt N" | tạm thời; hết `max_attempts` thì vĩnh viễn `attempts_exhausted` |
+  | lỗi provider/mạng | `classify()` dùng chung với job memory |
 
-  | Lỗi | Phân loại | Kết quả |
-  |---|---|---|
-  | `EvaluationServiceError`, `NoGradableTurnsError` | vĩnh viễn | `nothing_to_grade` hoặc `grading_failed` |
-  | `EvaluationGradingError("Báo cáo đang được tổng hợp")` (claim trả `None`) | **không phải lỗi** | `RETRY` sau 60 s, vì đã có worker hoặc request khác đang chấm |
-  | `EvaluationGradingError` "Không chấm được lượt N" | tạm thời | thử lại cho đến `max_attempts`, sau đó vĩnh viễn với lý do `attempts_exhausted` |
-  | lỗi LLM hoặc mạng | qua `classify()` dùng chung | như job memory |
+- `after_report(db, sid, result)`: tách từ `graph/runtime.py` `score`: enqueue question suggestions + `mark_queued`/`enqueue` job memory. API và worker cùng gọi.
+- `notify_report_ready / notify_report_failed / notify_report_not_gradable`: `notify_user` với `type_="interview_report"`, `dedupe_key="interview-report:{sid}:{kind}:{attempt}"`, `data={"kind", "sessionId", "link": "/interview/results/{sid}"}`. `report_ready` ghi **trong cùng transaction với `DONE`** qua hook `on_done` trong `evaluate_closed_session` ngay trước `commit` (report.py:691).
+- Admin: `admin_notifier` đã tạo thông báo `grading_failed` cho mọi job `FAILED` trong `FAILED_LOOKBACK_HOURS`; chỉ cần `pipeline_board` không coi `NOT_GRADABLE` là `grading_failed`.
+- Tách `classify`, `retry_delay_seconds`, `_try_lock` từ `extraction_job.py` ra `jobs/retry_policy.py`; refactor không đổi hành vi.
 
-  Lỗi "Không chấm được lượt N" vừa có thể do LLM đang sập, vừa có thể do bug cố định như lỗi NO_ATTEMPT đã sửa. Vì không phân biệt được, ta cho nó một số lần thử có hạn rồi dừng và báo admin. Đây đúng là trường hợp cần dừng lại.
-- **`after_report(db, sid, result)`**: tách khỏi `graph/runtime.py` `score` các bước chạy sau khi có report: enqueue question suggestions và `mark_queued`/`enqueue` cho job memory. Cả `score` (API) lẫn worker đều gọi hàm này, để hai đường không lệch nhau.
-- **`notify_report_ready(db, sid, user_id)`** và **`notify_report_failed(...)`**: gọi `notify_user` với:
-  - `type_="interview_report"`;
-  - `dedupe_key="interview-report:{sid}:ready"` hoặc `":failed:{attempt_count}"`;
-  - `data={"kind": "report_ready" | "report_failed", "sessionId": sid, "link": f"/interview/results/{sid}"}`.
+### 5.2 "Có gì để chấm"
 
-  `report_ready` phải được ghi **trong cùng transaction với `DONE`**: thêm hook `on_done` vào `evaluate_closed_session` ngay trước `commit` ở dòng 691. Nhờ vậy không thể có thông báo mà không có report, hoặc ngược lại.
-- **Báo admin khi thất bại vĩnh viễn**: phát `trace_event("interviewer", "evaluation_job_failed", permanent=True, …)`. Cần kiểm tra `admin_notifier` có tự biến sự kiện này thành thông báo cho admin không; nếu không thì gọi `notify_role(db, "admin", …)`.
+Cùng quy tắc trang kết quả đang dùng (`page.tsx:103–143`): ít nhất một `CANDIDATE_ANSWER` thuộc lượt không phải `WARM_UP`/`CLOSING`. Viết thành một câu SQL. Không có thì ghi `NOT_GRADABLE` `nothing_to_grade` ngay, không đẩy job, không gọi LLM; vẫn thông báo ứng viên vì họ đang chờ.
 
-Phần dùng chung với `extraction_job.py` gồm `classify`, `retry_delay_seconds` và `_try_lock`. Tách chúng ra `src/modules/interviews/jobs/retry_policy.py` và cho `extraction_job.py` import lại; đây là refactor không đổi hành vi.
+### 5.3 Celery task `workers/tasks/interview_evaluation.py`
 
-### 5.2 Khi nào coi là "có gì để chấm"
-
-Dùng cùng quy tắc trang kết quả đang dùng (`page.tsx` dòng 103–143): có ít nhất một tin nhắn `CANDIDATE_ANSWER` thuộc một lượt không phải `WARM_UP` hoặc `CLOSING`. Viết thành một câu SQL trong `evaluation_job.py`.
-
-- Phiên không có gì để chấm (ví dụ `TECHNICAL_FAILURE` ngay từ đầu) thì **không tạo job và không gửi thông báo**.
-- Trường hợp sót lọt vẫn được `evaluate_closed_session` chặn bằng `EvaluationServiceError` ở dòng 402. Khi đó job thành `permanent`, `nothing_to_grade`, và cũng không gửi thông báo.
-
-### 5.3 Celery task `src/workers/tasks/interview_evaluation.py`
-
-- Tên task là `interview.evaluation.grade_session`, chạy trên queue mới **`interview-evaluation`**.
-- Ánh xạ kết quả sang Celery giống `interview_memory.py`:
-  - `RETRY` dẫn đến `self.retry(countdown=60)`;
-  - lỗi tạm thời dẫn đến `self.retry(countdown=retry_delay_seconds(attempt))`;
-  - lỗi vĩnh viễn thì task trả về thành công, vì job đã ghi `FAILED` và đã gửi thông báo.
-- `max_retries` lấy từ `INTERVIEW_EVALUATION_MAX_ATTEMPTS` (mặc định 4). Với base 30 s, các lần thử cách nhau khoảng 30 s, 1 phút, 2 phút, tổng dưới 5 phút.
-- `soft_time_limit=540` và `time_limit=600`, khớp với lease 10 phút.
-- Đăng ký task trong `celery_app.py`: thêm vào `include` và route `"interview.evaluation.*": {"queue": settings.rabbitmq_interview_evaluation_queue}`.
-
-**Worker riêng.** Worker hiện có chạy `--concurrency=1` và dùng chung cho CV, JD, matching và memory (docker-compose.yml:140). Một lần chấm 1–3 phút sẽ chặn parse CV. Vì vậy thêm service `worker-interview` trong `docker-compose.yml`:
-
-```yaml
-command: ["celery", ..., "worker", "--concurrency=2", "--queues=interview-evaluation"]
-```
-
-Service này dùng cùng image và env với worker kia.
+- Tên `interview.evaluation.grade_session`, queue `interview-evaluation`, `include` + `task_routes` trong `celery_app.py`.
+- `RETRY` → `self.retry(countdown=60)`; tạm thời → `self.retry(countdown=retry_delay_seconds(attempt))`; vĩnh viễn/NOT_GRADABLE → task trả về thành công.
+- `max_retries = INTERVIEW_EVALUATION_MAX_ATTEMPTS - 1` (mặc định 4 lần thử: ~30 s, 1', 2'); `soft_time_limit=540`, `time_limit=600` khớp lease.
+- `docker-compose.yml`: service `worker-interview`, cùng image/env với `worker`, `--concurrency=2 --queues=interview-evaluation`. Worker cũ giữ nguyên queue.
 
 ### 5.4 Reconciler `reconcile_evaluations`
 
-Chạy trong lifespan của API (`main.py`), cạnh `_memory_reconcile_loop`, mỗi 60 s, có advisory lock cho mỗi lượt quét.
+Trong lifespan API, cạnh `_memory_reconcile_loop`, mỗi 60 s, advisory lock mỗi lượt. Chọn phiên `CLOSED`, `ended_at` trong 6 giờ và cũ hơn 30 s, chưa có `interview_evaluations`, có gì để chấm, và job: chưa có; `QUEUED`/`PROCESSING` quá lease; `FAILED` tạm thời có `next_retry_at` đã qua. Tối đa 20 phiên/lượt. Quá `MAX_DISPATCHES` (5) → `permanent`, `dispatch_exhausted`, thông báo thất bại. Job đã `attempts_exhausted` không được đẩy lại. Script `scripts/ops/reconcile_evaluations.py --hours --dry-run`.
 
-Phiên được chọn khi thoả tất cả các điều kiện sau:
+### 5.5 Gọi `schedule_evaluation` sau khi commit đóng phiên
 
-- `status='CLOSED'` và `ended_at` nằm trong 6 giờ gần nhất (cửa sổ ngắn, tránh backfill tốn tiền LLM cho phiên cũ);
-- `ended_at` cũ hơn 30 s (cho dispatch thường kịp chạy);
-- chưa có `interview_evaluations`;
-- có gì để chấm (mục 5.2);
-- job thuộc một trong các trường hợp: chưa có; `QUEUED` hoặc `PROCESSING` quá lease; `FAILED` không vĩnh viễn mà `next_retry_at` đã qua.
-
-Mỗi lượt xử lý tối đa 20 phiên, phiên được thử lâu nhất xếp trước. Phiên đã đẩy lại quá `MAX_DISPATCHES` (5) lần thì chuyển `permanent`, lý do `dispatch_exhausted`, rồi gửi thông báo thất bại.
-
-Reconciler là **lưới an toàn duy nhất cho các phiên reaper đóng**. Cũng có thể cho `reap_abandoned_sessions` gọi `schedule_evaluation` với các id nó trả về; xem mục 5.5.
-
-Script vận hành `scripts/ops/reconcile_evaluations.py` có `--hours` và `--dry-run`, giống script của memory.
-
-### 5.5 Nơi gọi `schedule_evaluation`, luôn **sau khi** commit việc đóng phiên
-
-| Nơi đóng phiên | File |
+| Nơi | File |
 |---|---|
-| lượt cuối, agent kết thúc | `session/chat_runtime.py` `_close_session` (dòng 2657) |
-| ứng viên bấm kết thúc, hết giờ | `session/chat_runtime.py` `complete_chat_session` (dòng 2951) |
-| text runtime | `session/text_runtime.py` (dòng 221) |
-| reaper | `session/session_reaper.py`: dùng danh sách id trong `RETURNING id` |
+| lượt cuối, agent kết thúc | `session/chat_runtime.py` `_close_session` (2657) |
+| ứng viên bấm kết thúc, hết giờ | `session/chat_runtime.py` `complete_chat_session` (2951) |
+| text runtime | `session/text_runtime.py` (221) |
+| reaper | `session/session_reaper.py` với các id trong `RETURNING id` |
 
-Phòng voice đóng qua các command ở trên, nên không cần sửa thêm. Mỗi lời gọi bọc trong `try/except` và chỉ ghi log khi lỗi: **việc đẩy job không bao giờ được làm hỏng việc đóng phiên**.
+Mỗi lời gọi `try/except`, chỉ log: **đẩy job không bao giờ làm hỏng việc đóng phiên**.
 
-### 5.6 API
+### 5.6 Ứng viên thoát đột ngột: giữ 10 phút, đóng băng
 
-- **`GET /sessions/{id}/evaluation/status`** (mới, chỉ chủ phiên gọi được). Trả về:
+Hiện trạng: voice agent thấy ứng viên rời phòng → chờ 20 s → `POST /runtime/left` (đánh dấu `candidate_left_at`) → agent rời phòng, không còn LLM/TTS. Chat: trang gửi "left" khi đóng, heartbeat mỗi phút. Reaper đóng sau `CANDIDATE_LEFT_GRACE_MINUTES = 5` với lý do `CANDIDATE_LEFT`.
 
-  ```json
-  {"status": "NONE|QUEUED|PROCESSING|DONE|FAILED",
-   "permanent": false, "reason": null, "attempt": 2,
-   "nextRetryAt": "...", "gradable": true}
-  ```
+Thay đổi:
 
-  Không lộ `last_error` cho ứng viên.
-- **`POST /sessions/{id}/evaluate`** chạy theo cờ `INTERVIEW_EVALUATION_BACKGROUND`:
-  - **cờ bật**: nếu đã có report thì trả 200 kèm report như hiện nay. Nếu chưa, gọi `mark_queued(manual=True)` và `enqueue`, rồi trả **202** kèm trạng thái. Nếu broker từ chối thì chạy chấm đồng bộ như hiện nay, để nút "Chấm lại" luôn có tác dụng.
-  - **cờ tắt**: giữ nguyên hành vi đồng bộ hiện tại.
-- `GET /sessions/{id}/evaluation` không đổi.
+- `CANDIDATE_LEFT_GRACE_MINUTES` 5 → **10**; `LiveKitInterviewRoom.tsx:549` đang hard-code 5 → đọc từ API/hằng số dùng chung; test `test_chat_presence.py:38` và các mock frontend cập nhật.
+- Reaper gọi `schedule_evaluation` cho phiên nó vừa đóng (5.5), nên phiên `CANDIDATE_LEFT` được chấm và thông báo nếu có câu trả lời.
+- Trong 10 phút đó không có chi phí AI nào phát sinh (agent đã rời; chat không có tin nhắn). Ứng viên quay lại thì xoá mốc và tiếp tục.
+- **Đồng hồ dừng khi vắng mặt** (quyết định 28/11). Mọi nơi tính thời gian còn lại đều lấy từ `interview_sessions.started_at` (`session_deadline.py`, `context.py:181–203`, `chat_runtime.py:608/795`, reaper, frontend `ChatInterviewProgress`, voice agent qua runtime). Vì vậy cách gọn nhất: khi ứng viên quay lại, **dời `started_at` tới trước đúng bằng thời gian vắng** trong cùng câu UPDATE xoá mốc; lưu `metadata.paused_seconds` (cộng dồn) và `metadata.first_started_at` (mốc thật, ghi lần đầu) để báo cáo và admin còn biết giờ bắt đầu thật. Điểm quay lại: chat là heartbeat `POST presence state=here` (router.py:1252; vắng = `now - candidate_left_at`, hoặc `now - candidate_seen_at - 60 s` khi mất mạng mà `candidate_seen_at` cũ hơn 150 s); voice là `POST /livekit/runtime/start` (lab.py:337, `_set_candidate_left(left=False)`). Thời gian vắng tối đa được bù là 10 phút (sau đó reaper đã đóng).
 
-### 5.7 Cấu hình (`.env.example`, `core/config.py`)
+### 5.7 API
+
+- `GET /sessions/{id}/evaluation/status` (mới, chủ phiên): `{status, permanent, reason, attempt, nextRetryAt, gradable}`; không lộ `last_error`.
+- `POST /sessions/{id}/evaluate`: có report → 200 như cũ. Chưa có → `mark_queued(manual=True)` + `enqueue` → **202** kèm trạng thái. Broker từ chối → chấm đồng bộ như cũ, để "Chấm lại" luôn có tác dụng.
+- `GET /sessions/{id}` và danh sách lịch sử thêm `evaluationStatus`.
+
+### 5.8 Cấu hình
 
 ```
-INTERVIEW_EVALUATION_BACKGROUND=0          # bật chấm nền
 INTERVIEW_EVALUATION_MAX_ATTEMPTS=4
 RABBITMQ_INTERVIEW_EVALUATION_QUEUE=interview-evaluation
 ```
@@ -202,100 +190,68 @@ RABBITMQ_INTERVIEW_EVALUATION_QUEUE=interview-evaluation
 
 ### 6.1 Trang kết quả `app/(interview-fullscreen)/interview/results/[id]/page.tsx`
 
-Khi `GET /evaluation` trả 404 và phiên có câu trả lời chấm được, gọi `GET /evaluation/status` rồi xử lý theo trạng thái:
+Khi `GET /evaluation` 404 và phiên có câu trả lời chấm được, gọi `GET /evaluation/status`:
 
 | Trạng thái | Hiển thị | Hành động |
 |---|---|---|
-| `QUEUED`, `PROCESSING` | "Đang chấm buổi phỏng vấn… **Bạn có thể rời trang, hệ thống sẽ báo trong chuông thông báo khi xong.**" Giữ `ProcessStatus` | poll 5 s; khi thấy `DONE` thì gọi `getEvaluation` |
-| `FAILED`, không vĩnh viễn | "Bộ chấm đang bận, hệ thống sẽ tự thử lại lúc HH:MM" | tiếp tục poll; vẫn có nút "Chấm lại ngay" |
-| `FAILED`, vĩnh viễn | "Chưa chấm được buổi này. Đội ngũ đã được báo." | nút "Chấm lại" (POST /evaluate) |
-| `NONE` (phiên cũ, hoặc cờ tắt) | như hiện nay | gọi `POST /evaluate`; nếu nhận 202 thì chuyển sang poll |
+| `PENDING` | "Đang chấm… **Bạn có thể rời trang, hệ thống sẽ báo ở chuông thông báo khi xong.**" + `ProcessStatus` | poll 5 s; `GRADED` → `getEvaluation` |
+| `FAILED` tạm thời | "Bộ chấm đang bận, sẽ tự thử lại lúc HH:MM" | tiếp tục poll; nút "Chấm lại ngay" |
+| `FAILED` vĩnh viễn | "Chưa chấm được buổi này. Đội ngũ đã được báo." | nút "Chấm lại" |
+| `NOT_GRADABLE` | lý do (không có câu trả lời / bản ghi âm không đọc được) | "Bắt đầu buổi mới"; "Chấm lại" chỉ với `unreadable_transcript` |
+| `NONE` | gọi `POST /evaluate`; 202 → poll | |
 
-Thêm hai quy tắc cho việc poll:
+Poll dừng khi tab ẩn, chạy lại khi hiện; sau 10 phút giãn ra 30 s; `PENDING` quá 10 phút hiện thêm nút "Chấm ngay" (POST `/evaluate?inline=1`).
 
-- dừng poll khi tab ẩn (`visibilitychange`), và poll lại ngay khi tab hiện lại;
-- sau 10 phút thì giãn ra 30 s một lần.
+### 6.2 Service, i18n, chuông
 
-### 6.2 Service và i18n
-
-- `interviewReport.service.ts`: thêm `getEvaluationStatus(sessionId)`. Sửa `evaluateSession` để nhận cả 200 (có report) lẫn 202 (có trạng thái).
-- i18n `report.page.*`: thêm các key `queued`, `canLeave`, `retryAt`, `failedPermanent`.
-
-### 6.3 Chuông thông báo
-
-- `CandidateNotificationBell` đã đọc `data.link` (`useAdminNotifications.ts:51`). Cần kiểm tra click điều hướng được đến `/interview/results/{id}`; nếu có lọc theo `type` thì thêm `interview_report`.
-- Lịch sử phỏng vấn và dashboard (`UserDashboardHome.tsx:268`): phiên đang chấm hiện nhãn "Đang chấm" thay vì "Chưa có điểm". Phần này tuỳ chọn, làm nếu còn thời gian.
+- `interviewReport.service.ts`: `getEvaluationStatus`; `evaluateSession` nhận 200 lẫn 202.
+- i18n `report.page.*`: `queued`, `canLeave`, `retryAt`, `failedPermanent`, `notGradable.*`.
+- `CandidateNotificationBell` đọc `data.link` (`useAdminNotifications.ts:51`); kiểm tra click mở `/interview/results/{id}`; thêm `interview_report` nếu có lọc theo `type`.
+- Lịch sử/dashboard (`UserDashboardHome.tsx:268`): nhãn theo `evaluationStatus` ("Đang chấm", "Không chấm được") thay vì "Chưa có điểm".
 
 ## 7. Kiểm thử
 
-**Unit, core** (`tests/modules/interviews/evaluator/test_evaluation_job.py`), dùng fake DB như test của job memory:
+**Core** (`tests/modules/interviews/evaluator/test_evaluation_job.py`, fake DB như test job memory):
 
-- `mark_queued` không đè `DONE` và không hồi sinh `permanent`, trừ khi `manual=True`.
-- `run_evaluation_job`:
-  - thành công: `DONE` và `report_ready` nằm trong một commit;
-  - claim trả `None`: `RETRY`, không ghi `FAILED`;
-  - `EvaluationServiceError`: vĩnh viễn, không gửi thông báo;
-  - `EvaluationGradingError`: lần 1 đến 3 là tạm thời và raise; lần 4 là vĩnh viễn, gửi thông báo thất bại và phát sự kiện cho admin.
-- Thông báo không bị trùng khi job chạy hai lần (`dedupe_key`).
-- Reconciler:
-  - bỏ qua phiên trong thời gian grace;
-  - bỏ qua phiên ngoài cửa sổ 6 giờ;
-  - bỏ qua phiên không có gì để chấm;
-  - đẩy lại job hết lease;
-  - chuyển `dispatch_exhausted` đúng lúc;
-  - compare-and-set khi bị tranh chấp.
-- Gọi `schedule_evaluation` ở cả 4 chỗ đóng phiên; broker lỗi không làm hỏng việc đóng phiên.
-- `score` qua API và qua worker cùng gọi `after_report`, nên question suggestions và job memory chỉ được đẩy một lần.
-- Router:
-  - `/evaluation/status` chỉ chủ phiên gọi được, không có `last_error`;
-  - `POST /evaluate` trả 202 khi cờ bật, đồng bộ khi cờ tắt, đồng bộ khi broker lỗi.
-- Test Celery task: ánh xạ retry và lỗi vĩnh viễn, như `test_interview_memory_task`.
+- `mark_queued` không đè `DONE`/`NOT_GRADABLE`, không hồi sinh `permanent` trừ `manual=True`.
+- `run_evaluation_job`: DONE + `report_ready` một commit; claim `None` → RETRY không ghi FAILED; `EvaluationServiceError`/`NoGradableTurnsError` → NOT_GRADABLE + thông báo lý do; `EvaluationGradingError` lần 1–3 tạm thời, lần 4 vĩnh viễn + thông báo; 401 → vĩnh viễn ngay.
+- Thông báo không trùng khi job chạy hai lần.
+- Reconciler: grace, cửa sổ 6 giờ, không có gì để chấm, hết lease, `dispatch_exhausted`, không đẩy lại `attempts_exhausted`, compare-and-set.
+- `schedule_evaluation` ở 4 chỗ đóng phiên; broker lỗi không hỏng việc đóng.
+- `after_report` được gọi đúng một lần cả hai đường.
+- Router: `/evaluation/status` chỉ chủ phiên, không có `last_error`; `POST /evaluate` 202 / đồng bộ khi broker lỗi; `evaluationStatus` trong lịch sử.
+- Celery task: ánh xạ retry và lỗi vĩnh viễn.
+- Reaper: 10 phút; gọi schedule với id đã đóng.
+- `pipeline_board`: `NOT_GRADABLE` không là `grading_failed`.
 
-**Frontend** (vitest):
+**Frontend** (vitest): reducer trang kết quả cho 5 trạng thái; dừng poll khi tab ẩn.
 
-- reducer trạng thái của trang kết quả: poll dẫn đến DONE, FAILED tạm thời, FAILED vĩnh viễn, và NONE rồi 202;
-- dừng poll khi tab ẩn.
+**Docker thật:**
 
-**Chạy thật trong Docker**, cờ bật:
+1. Kết thúc buổi voice rồi đóng tab ngay → trong 3 phút có thông báo, click mở báo cáo.
+2. Rời phòng giữa chừng, không quay lại → sau 10 phút phiên đóng `CANDIDATE_LEFT`, được chấm, có thông báo. Trong 10 phút không có `ai_call_logs` mới.
+3. Tắt `worker-interview` khi job `PROCESSING`, bật lại → job được giao lại hoặc reconciler nhặt; một report, một thông báo.
+4. `LLM_API_KEY` sai → 401 vĩnh viễn ngay, thông báo ứng viên + admin, không vòng lặp.
+5. Dừng RabbitMQ khi phiên đóng → job `QUEUED`; bật lại → reconciler đẩy, `DONE`.
+6. Phiên chỉ có WARM_UP → `NOT_GRADABLE` ngay, không gọi LLM, có thông báo.
 
-1. Kết thúc một buổi voice rồi đóng tab ngay. Trong vòng 3 phút phải có thông báo ở chuông, click vào mở được báo cáo.
-2. Rời phòng giữa chừng để reaper đóng phiên sau 5 phút. Phiên phải được chấm và có thông báo.
-3. Tắt container `worker-interview` khi job đang `PROCESSING`, rồi bật lại. Job phải được giao lại hoặc reconciler nhặt lại, và vẫn chỉ có một report và một thông báo.
-4. Tạm đổi `LLM_API_KEY` thành key sai. Lỗi 401 phải thành vĩnh viễn ngay, gửi thông báo thất bại cho ứng viên và admin, không có vòng lặp thử lại.
-5. Dừng RabbitMQ khi phiên đóng. Job phải ở `QUEUED`; bật broker lại thì reconciler đẩy đi và job thành `DONE`.
-
-Theo dõi chi phí: đếm số lần gọi LLM cho mỗi phiên trong các kịch bản 3 và 5. Không được chấm hai lần.
+Theo dõi số lần gọi LLM mỗi phiên ở 3 và 5: không chấm hai lần.
 
 ## 8. Thứ tự triển khai
 
-| Bước | Nội dung | Ước lượng |
-|---|---|---|
-| 1 | Migration; tách `jobs/retry_policy.py`; `evaluation_job.py` gồm state, run, notify; unit test | 1 ngày |
-| 2 | Celery task, queue và service `worker-interview`; `after_report`; hook `on_done` trong `evaluate_closed_session` | 0,5 ngày |
-| 3 | `schedule_evaluation` ở 4 chỗ đóng phiên; reconciler và script ops | 0,5 ngày |
-| 4 | API `/evaluation/status`; `POST /evaluate` theo cờ | 0,5 ngày |
-| 5 | Frontend: poll, các trạng thái, i18n, kiểm tra chuông thông báo | 0,5–1 ngày |
-| 6 | Chạy 5 kịch bản thật trong Docker; cập nhật `ARCHITECTURE.md` | 0,5 ngày |
-
-Bật cờ `INTERVIEW_EVALUATION_BACKGROUND=1` trên môi trường dev sau bước 6. Cờ tắt thì hệ thống chạy y như hiện nay.
+| Bước | Nội dung |
+|---|---|
+| 0 | ✅ sửa lỗi logic chấm điểm (mục 2) |
+| 1 | migration; `jobs/retry_policy.py`; `evaluation_job.py` (state, run, notify); unit test |
+| 2 | Celery task, queue, `worker-interview`; `after_report`; hook `on_done` |
+| 3 | `schedule_evaluation` ở 4 chỗ; reaper 10 phút; reconciler + script ops |
+| 4 | API status, `POST /evaluate` 202, `evaluationStatus` trong lịch sử; `pipeline_board` |
+| 5 | Frontend: poll, trạng thái, i18n, chuông, lịch sử |
+| 6 | 6 kịch bản Docker; cập nhật `ARCHITECTURE.md` |
 
 ## 9. Rủi ro
 
-- **Chấm trùng, tốn tiền gấp đôi**: đã có ba lớp chặn.
-  1. Claim lease trong `evaluate_closed_session` vẫn giữ nguyên.
-  2. Advisory lock.
-  3. Câu kiểm tra `already_evaluated` ở dòng 196.
-
-  Rủi ro còn lại: ứng viên đang ở trang và bấm "Chấm lại" đúng lúc worker đang chấm. Khi đó claim trả `None`, API trả 202 "đang chấm", và không có lần chấm thứ hai.
-- **Lỗi cố định bị thử lại tốn tiền**: tối đa 4 lần thử, sau đó tối đa 5 lần reconciler đẩy lại, mỗi lần đều bị giới hạn. Nếu cần chặt hơn, khi reconciler gặp job đã `attempts_exhausted` thì không đẩy lại nữa. **Đề xuất làm vậy**: reconciler chỉ đẩy lại job hết lease hoặc chưa từng được đẩy, không đẩy lại job đã `FAILED` sau đủ số lần thử.
-- **Worker không chạy** (dev quên bật `worker-interview`): job nằm ở `QUEUED`. Trang kết quả hiện "đang chấm" mãi. Cách giảm thiểu:
-  - sau 10 phút ở `QUEUED`, trang hiện nút "Chấm ngay", gọi POST `/evaluate?inline=1`;
-  - admin `pipeline_health` cảnh báo số job `QUEUED` quá 5 phút.
-- **Thông báo đến khi ứng viên vẫn đang ở trang**: chấp nhận được, vì đây chỉ là một mục trong chuông thông báo.
-
-## 10. Câu hỏi cần chốt trước khi làm
-
-1. **Worker riêng `worker-interview`** (đề xuất), hay dùng chung worker hiện có (chặn CV)?
-2. **Thông báo khi thất bại hẳn** gửi cho ứng viên ("Chưa chấm được, bạn có thể bấm chấm lại") và admin (đề xuất), hay chỉ cho admin?
-3. **Phiên do reaper đóng** (ứng viên bỏ đi giữa chừng) có chấm và thông báo không? Đề xuất là có, nếu phiên có câu trả lời chấm được.
-4. **Migration** thêm cột vào `interview_evaluation_jobs` (đề xuất), hay lưu trạng thái trong `metadata` như job memory để tránh migration?
+- **Chấm trùng**: claim lease + advisory lock + `already_evaluated`. Ứng viên bấm "Chấm lại" khi worker đang chấm → claim `None` → 202 "đang chấm".
+- **Lỗi cố định bị thử lại tốn tiền**: tối đa 4 lần thử; reconciler không đẩy lại job `attempts_exhausted`.
+- **Worker không chạy**: job `QUEUED`; trang hiện "Chấm ngay" sau 10 phút; `pipeline_health` cảnh báo `QUEUED` quá 5 phút.
+- **Thông báo đến khi ứng viên vẫn ở trang**: chấp nhận, chỉ là một mục trong chuông.

@@ -1,3 +1,4 @@
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -428,8 +429,14 @@ async def test_grading_failure_surfaces_as_503_through_the_agent_graph() -> None
     async def _grading_fails(**_kwargs):
         raise EvaluationGradingError("Không chấm được 2/3 lượt trả lời. Vui lòng thử lại sau.")
 
+    async def _broker_refused(*_args, **_kwargs):
+        # The job could not be queued: the request grades inline, as before.
+        return {"scheduled": True, "dispatched": False, "status": "QUEUED"}
+
     with (
         patch.object(router_module, "_owned_session", _owned),
+        patch.object(router_module, "get_session_evaluation", _no_report),
+        patch.object(router_module, "schedule_evaluation", _broker_refused),
         patch.object(agent_runtime, "get_session_evaluation", _no_report),
         patch.object(agent_runtime, "evaluate_closed_session", _grading_fails),
     ):
@@ -440,6 +447,41 @@ async def test_grading_failure_surfaces_as_503_through_the_agent_graph() -> None
 
     assert exc_info.value.status_code == 503
     assert "thử lại" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+async def test_a_queued_grading_answers_202_with_the_job_status() -> None:
+    """The report page waits for the worker; the bell rings when the report is ready."""
+    session = {"id": "sess-queue", "plan_id": "plan-queue", "status": "CLOSED"}
+
+    async def _owned(*_args, **_kwargs):
+        return session
+
+    async def _no_report(**_kwargs):
+        return None
+
+    async def _queued(*_args, **kwargs):
+        assert kwargs == {"reason": "requested", "manual": True}
+        return {"scheduled": True, "dispatched": True, "status": "QUEUED"}
+
+    async def _status(_db, _sid):
+        return {"status": "PENDING", "permanent": False, "reason": None, "attempt": 0, "nextRetryAt": None}
+
+    with (
+        patch.object(router_module, "_owned_session", _owned),
+        patch.object(router_module, "get_session_evaluation", _no_report),
+        patch.object(router_module, "schedule_evaluation", _queued),
+        patch.object(router_module, "evaluation_status", _status),
+    ):
+        response = await router_module.evaluate_session_endpoint(
+            session_id="sess-queue", user={"sub": "u1"}, db=AsyncMock()
+        )
+
+    assert response.status_code == 202
+    assert json.loads(response.body) == {
+        "status": "PENDING", "permanent": False, "reason": None, "attempt": 0, "nextRetryAt": None,
+        "sessionStatus": "CLOSED",
+    }
 
 
 @pytest.mark.asyncio

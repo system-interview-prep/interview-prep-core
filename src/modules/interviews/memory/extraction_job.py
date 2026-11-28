@@ -61,9 +61,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import random
 from datetime import UTC, datetime
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -71,6 +71,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.config import get_settings
 from src.core.trace_logging import trace_event
 from src.modules.interviews.graph.checkpoints import MemoryStoreUnavailable
+from src.modules.interviews.jobs import retry_policy
+from src.modules.interviews.jobs.retry_policy import (
+    BACKOFF_BASE_SECONDS,
+    BACKOFF_MAX_SECONDS,
+    PermanentJobError,
+    TransientJobError,
+    retry_delay_seconds,
+    try_advisory_lock,
+)
 from src.modules.interviews.memory import candidate_memory
 from src.modules.interviews.memory.candidate_memory import extract_after_session
 
@@ -98,9 +107,8 @@ EXTRACT_TASK_NAME = "interview.memory.extract_after_session"
 JOB_FIELD = "memory_extraction"
 #: How long a busy session's lock is assumed to linger before a retry is useful.
 RETRY_IN_SECONDS = 60
-#: Exponential backoff for transient failures: 30 s, 60 s, 120 s ... capped.
-BACKOFF_BASE_SECONDS = 30
-BACKOFF_MAX_SECONDS = 600
+#: Exponential backoff (jobs/retry_policy.py): 30 s, 60 s, 120 s ... capped.
+__all__ += ["BACKOFF_BASE_SECONDS", "BACKOFF_MAX_SECONDS"]
 #: A QUEUED/PROCESSING state younger than this is left alone by the reconciler.
 LEASE_SECONDS = 900
 #: The reconciler ignores evaluations younger than this (normal dispatch is in flight).
@@ -120,73 +128,27 @@ MAX_DISPATCHES = 5
 RECONCILE_LOCK_KEY = "interview-memory:reconcile"
 
 
-class TransientExtractionError(RuntimeError):
+class TransientExtractionError(TransientJobError):
     """Retry later: the store, the database or the provider was unavailable."""
 
 
-class PermanentExtractionError(RuntimeError):
+class PermanentExtractionError(PermanentJobError):
     """Do not retry: nothing will change (missing dependency, attempts exhausted)."""
 
 
 # ------------------------------------------------------------ classification
 
-#: Provider errors that a retry cannot fix: the request itself is refused.
-#: Seen on the real broker: a 401 was retried as if the provider were down.
-_PERMANENT_MARKERS = (
-    "AuthenticationError",
-    "PermissionDeniedError",
-    "BadRequestError",
-    "NotFoundError",
-    "UnprocessableEntityError",
-)
-_TRANSIENT_MARKERS = (
-    "OperationalError",
-    "InterfaceError",
-    "DisconnectionError",
-    "ConnectionError",
-    "ConnectionRefused",
-    "ConnectionReset",
-    "BrokenPipe",
-    "Timeout",
-    "RateLimit",
-    "APIConnection",
-    "APIStatusError",
-    "ServiceUnavailable",
-    "InternalServerError",
-    "TemporaryFailure",
-)
-
 
 def classify(exc: BaseException) -> str:
-    """``"transient"`` or ``"permanent"`` for one failure.
+    """``"transient"`` or ``"permanent"`` for one failure (jobs/retry_policy.py).
 
-    Disabled memory is not a failure at all and never reaches here. A missing
-    dependency (``ImportError``) is permanent: no retry installs it. A request
-    the provider refuses (401/403/400/404) is permanent too. Connection,
-    timeout and provider-availability errors are transient. Anything else is
-    *treated* as transient so a bounded retry gets a chance; the attempt cap
-    turns it permanent (see :func:`run_memory_extraction_job`).
+    Disabled memory is not a failure at all and never reaches here. A store
+    that cannot be opened says itself whether that is permanent (missing
+    ``memory`` extra) or transient (connection); the rest is the shared policy.
     """
-    if isinstance(exc, PermanentExtractionError):
-        return "permanent"
     if isinstance(exc, MemoryStoreUnavailable):
         return "permanent" if exc.permanent else "transient"
-    if isinstance(exc, (ImportError, ModuleNotFoundError)):
-        return "permanent"
-    if isinstance(exc, (TransientExtractionError, ConnectionError, TimeoutError, OSError, asyncio.TimeoutError)):
-        return "transient"
-    names = {klass.__name__ for klass in type(exc).__mro__}
-    if any(marker in name for name in names for marker in _PERMANENT_MARKERS):
-        return "permanent"
-    if any(marker in name for name in names for marker in _TRANSIENT_MARKERS):
-        return "transient"
-    return "transient"
-
-
-def retry_delay_seconds(attempt: int, *, jitter: Callable[[], float] = random.random) -> int:
-    """Bounded exponential backoff with jitter for the ``attempt``-th failure (1-based)."""
-    delay = min(BACKOFF_MAX_SECONDS, BACKOFF_BASE_SECONDS * (2 ** max(0, attempt - 1)))
-    return int(delay + jitter() * min(delay, 30))
+    return retry_policy.classify(exc)
 
 
 def max_attempts() -> int:
@@ -300,10 +262,7 @@ async def mark_queued(db: AsyncSession, session_id: str, *, reason: str = "score
     return state
 
 
-async def _try_lock(db: AsyncSession, key: str) -> bool:
-    """A transaction-scoped advisory lock; released at commit/rollback."""
-    locked = await db.scalar(text("SELECT pg_try_advisory_xact_lock(hashtext(:key))"), {"key": key})
-    return bool(locked)
+_try_lock = try_advisory_lock
 
 
 # --------------------------------------------------------------------- job

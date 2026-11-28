@@ -90,10 +90,17 @@ def board_step(
     job_status = str(row.get("job_status") or "").upper()
     if job_status == "PROCESSING":
         return {"step": "grading", "since": _iso(row.get("job_updated_at")), **(grading or {})}
+    if job_status == "QUEUED" and status == "CLOSED":
+        return {"step": "grading", "state": "queued", "since": _iso(row.get("job_updated_at"))}
     if job_status == "FAILED" and status == "CLOSED":
         return {"step": "grading_failed", "since": _iso(row.get("job_updated_at"))}
     if status == "CLOSED":
-        return {"step": "finished", "since": _iso(row.get("ended_at")), "endReason": row.get("end_reason")}
+        # NOT_GRADABLE (nothing to grade, unreadable transcripts) is a finished
+        # session without a report, not a grading failure.
+        return {
+            "step": "finished", "since": _iso(row.get("ended_at")), "endReason": row.get("end_reason"),
+            **({"notGradable": True} if job_status == "NOT_GRADABLE" else {}),
+        }
     plan_status = str(row.get("plan_status") or "").upper()
     if plan_status in {"", "DRAFT"}:
         return {"step": "planning", "since": _iso(row.get("plan_updated_at") or row.get("started_at"))}

@@ -120,11 +120,14 @@ async def test_start_grading_runs_in_the_background(monkeypatch) -> None:
     graded: list[str] = []
     gate = asyncio.Event()
 
-    async def _evaluate(db, session_id):
+    async def _evaluate(db, session_id, *, attempt, max_attempts):
+        # One attempt, final: the admin asked for exactly one run.
+        assert (attempt, max_attempts) == (1, 1)
         await gate.wait()
         graded.append(session_id)
+        return {"sessionId": session_id, "status": "DONE"}
 
-    monkeypatch.setattr(actions, "evaluate_closed_session", _evaluate)
+    monkeypatch.setattr(actions, "run_evaluation_job", _evaluate)
     monkeypatch.setattr(actions, "SessionFactory", _FactoryDb)
     db = _Db(session=_session("CLOSED"))
 
@@ -142,16 +145,33 @@ async def test_start_grading_runs_in_the_background(monkeypatch) -> None:
 async def test_background_failure_is_reported_not_raised(monkeypatch) -> None:
     events: list[str] = []
 
-    async def _boom(db, session_id):
+    async def _boom(db, session_id, **_):
         raise RuntimeError("grader down")
 
-    monkeypatch.setattr(actions, "evaluate_closed_session", _boom)
+    monkeypatch.setattr(actions, "run_evaluation_job", _boom)
     monkeypatch.setattr(actions, "SessionFactory", _FactoryDb)
     monkeypatch.setattr(actions, "trace_event", lambda workflow, event, **_: events.append(event))
 
     await actions.start_grading(_Db(session=_session("CLOSED")), "ses-2")
     await actions._running["ses-2"]
     assert events == ["evaluation_admin_requested", "evaluation_admin_failed"]
+
+
+async def test_a_settled_non_done_outcome_is_reported_as_a_failure(monkeypatch) -> None:
+    """The job settles NOT_GRADABLE / permanent FAILED itself; the admin view still hears "failed"."""
+    events: list[tuple[str, dict]] = []
+
+    async def _not_gradable(db, session_id, **_):
+        return {"sessionId": session_id, "status": "NOT_GRADABLE", "reason": "unreadable_transcript"}
+
+    monkeypatch.setattr(actions, "run_evaluation_job", _not_gradable)
+    monkeypatch.setattr(actions, "SessionFactory", _FactoryDb)
+    monkeypatch.setattr(actions, "trace_event", lambda workflow, event, **kw: events.append((event, kw)))
+
+    await actions.start_grading(_Db(session=_session("CLOSED")), "ses-3")
+    await actions._running["ses-3"]
+    assert [name for name, _ in events] == ["evaluation_admin_requested", "evaluation_admin_failed"]
+    assert events[1][1]["error_type"] == "NOT_GRADABLE"
 
 
 class _PendingDb:

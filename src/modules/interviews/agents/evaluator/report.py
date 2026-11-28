@@ -31,6 +31,7 @@ from src.modules.interviews.agents.evaluator.evaluation_types import (
     TurnEvaluationInput,
 )
 from src.modules.interviews.agents.evaluator.grading_cache import DatabaseVerdictCache
+from src.modules.interviews.agents.evaluator.report_notifications import notify_report_ready
 
 logger = logging.getLogger("InterviewEvaluationService")
 
@@ -41,6 +42,10 @@ _MIN_COVERAGE_FOR_CONFIDENT_DECISION = 0.6
 
 class EvaluationServiceError(RuntimeError):
     pass
+
+
+class EvaluationBusyError(EvaluationGradingError):
+    """Another request or worker holds the grading lease; not a failure."""
 
 
 # Preset turns (no Question Bank rubric) count half of an average JD competency.
@@ -421,7 +426,7 @@ async def _evaluate_closed_session(
                 attempt_count = interview_evaluation_jobs.attempt_count + 1,
                 last_error = NULL,
                 updated_at = now()
-            WHERE interview_evaluation_jobs.status = 'FAILED'
+            WHERE interview_evaluation_jobs.status IN ('QUEUED', 'FAILED', 'NOT_GRADABLE')
                OR interview_evaluation_jobs.lease_until < now()
             RETURNING session_id
             """
@@ -435,7 +440,7 @@ async def _evaluate_closed_session(
             {"sid": session_id},
         ):
             return None
-        raise EvaluationGradingError("Báo cáo đang được tổng hợp. Vui lòng thử lại sau.")
+        raise EvaluationBusyError("Báo cáo đang được tổng hợp. Vui lòng thử lại sau.")
     await db.commit()
     trace_event(
         "interviewer",
@@ -683,10 +688,23 @@ async def _evaluate_closed_session(
     await db.execute(
         text(
             "UPDATE interview_evaluation_jobs SET status = 'DONE', lease_until = now(), "
-            "last_error = NULL, updated_at = now() WHERE session_id = :sid"
+            "last_error = NULL, permanent = false, failure_reason = NULL, next_retry_at = NULL, "
+            "notified_at = now(), updated_at = now() WHERE session_id = :sid"
         ),
         {"sid": session_id},
     )
+    # The candidate's bell rings in the same transaction as the report: never
+    # a notification without a report, nor a report without one. Deduplicated
+    # per session, so the API and the worker cannot ring it twice. A savepoint
+    # keeps a failed insert from poisoning the report's own commit.
+    try:
+        if isinstance(db, AsyncSession):
+            async with db.begin_nested():
+                await notify_report_ready(db, session_id)
+        else:  # test doubles without savepoints
+            await notify_report_ready(db, session_id)
+    except Exception:  # noqa: BLE001 - a lost bell must not lose the report
+        logger.warning("report-ready notification for %s not written", session_id, exc_info=True)
 
     await db.commit()
     trace_event(

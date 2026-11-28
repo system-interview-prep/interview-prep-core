@@ -249,6 +249,11 @@ class Settings(BaseSettings):
     rabbitmq_jd_queue: str = "jd-processing"
     rabbitmq_matching_queue: str = "matching"
     rabbitmq_max_attempts: int = 3
+    # Background grading (agents/evaluator/evaluation_job.py): its own queue so
+    # a minutes-long grade never holds up CV parsing on the shared worker, and
+    # its own attempt cap (each attempt is a full grading run).
+    rabbitmq_interview_evaluation_queue: str = "interview-evaluation"
+    interview_evaluation_max_attempts: int = Field(default=4, ge=1, le=10)
 
     @field_validator("cors_origins", mode="before")
     @classmethod

@@ -27,6 +27,7 @@ from src.modules.interviews.admin.pipeline_live import bridge as pipeline_live_b
 from src.modules.interviews.session.session_reaper import session_reaper_loop
 from src.modules.interviews.memory import candidate_memory as _candidate_memory
 from src.modules.interviews.memory.extraction_job import reconcile_loop as _memory_reconcile_loop
+from src.modules.interviews.jobs.evaluation_job import reconcile_loop as _evaluation_reconcile_loop
 from src.modules.interviews.agents.planner.planner import configured_planner_policy
 from src.modules.job_descriptions import build_module as build_job_descriptions_module
 from src.modules.matching import build_module as build_matching_module
@@ -124,6 +125,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     livekit_agent: asyncio.subprocess.Process | None = None
     session_reaper: asyncio.Task[None] | None = None
     memory_reconciler: asyncio.Task[None] | None = None
+    evaluation_reconciler: asyncio.Task[None] | None = None
     settings = get_settings()
     # Validate the opt-in interview planner policy before serving traffic. A bad
     # value used to surface only when a candidate called POST /plan, and the
@@ -141,6 +143,11 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             livekit_agent = await _start_livekit_agent(settings)
             session_reaper = asyncio.create_task(
                 session_reaper_loop(SessionFactory), name="interview-session-reaper"
+            )
+            # Re-dispatch closed sessions whose grading never started or never
+            # finished (broker down at close, worker lost, retry lost).
+            evaluation_reconciler = asyncio.create_task(
+                _evaluation_reconcile_loop(SessionFactory), name="interview-evaluation-reconciler"
             )
             if _candidate_memory.enabled() == "readwrite":
                 # V2 spec §9: re-dispatch graded sessions whose memory extraction
@@ -163,6 +170,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
                 if memory_reconciler is not None:
                     memory_reconciler.cancel()
                     await asyncio.gather(memory_reconciler, return_exceptions=True)
+                if evaluation_reconciler is not None:
+                    evaluation_reconciler.cancel()
+                    await asyncio.gather(evaluation_reconciler, return_exceptions=True)
                 await _stop_livekit_agent(livekit_agent)
 
 

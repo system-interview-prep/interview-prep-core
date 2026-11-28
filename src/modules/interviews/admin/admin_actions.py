@@ -24,8 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.trace_logging import trace_event
 from src.infrastructure.database import SessionFactory
-from src.modules.interviews.question_bank.suggestions import enqueue_session_question_suggestions
-from src.modules.interviews.agents.evaluator import evaluate_closed_session
+from src.modules.interviews.jobs.evaluation_job import run_evaluation_job
 
 logger = logging.getLogger(__name__)
 
@@ -144,11 +143,20 @@ _REFUSALS = {
 
 
 async def _grade(session_id: str) -> bool:
-    """Grade one session on its own database session; False when grading failed."""
+    """Grade one session on its own database session; False when grading failed.
+
+    One attempt through the background job's runner, so the outcome is
+    recorded and notified the same way the worker does it (a failed attempt
+    here is final: the admin asked for exactly one).
+    """
     try:
         async with SessionFactory() as db:
-            await evaluate_closed_session(db, session_id)
-        enqueue_session_question_suggestions(session_id)
+            result = await run_evaluation_job(db, session_id, attempt=1, max_attempts=1)
+        if result.get("status") != "DONE":
+            trace_event("interviewer", "evaluation_admin_failed", session_id=session_id, **{
+                "error_type": str(result.get("status")), "error_message": str(result.get("reason") or "")[:300],
+            })
+            return False
         trace_event("interviewer", "evaluation_admin_completed", session_id=session_id)
         return True
     except Exception as exc:  # noqa: BLE001 - reported in the pipeline view

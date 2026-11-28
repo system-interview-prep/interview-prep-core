@@ -31,6 +31,7 @@ from src.core.trace_logging import trace_event
 from src.modules.ai.facade import generate_text
 from src.modules.interviews.admin import interviewer_playbook
 from src.modules.interviews.core.guardrails import llm_checks
+from src.modules.interviews.jobs.evaluation_job import schedule_evaluation
 from src.modules.interviews.session.session_deadline import chat_deadline
 from src.modules.interviews.core.session_policy.blueprint import InterviewBlueprint, blueprint_from_payload
 from src.modules.interviews.core.dialogue import playbook, speech_checks
@@ -2746,6 +2747,9 @@ async def _close_session(db: AsyncSession, commit: TurnCommit) -> dict[str, Any]
         {"sid": ctx.session_id, "reason": end_reason},
     )
     await db.commit()
+    # Grading runs in the background from here, whether or not the candidate
+    # opens the report page; it never fails the close (jobs/evaluation_job.py).
+    await schedule_evaluation(db, ctx.session_id, reason=end_reason.lower())
 
     provenance = _decision_trace_fields(out, session_state)
     provenance["transition_reason"] = provenance["transition_reason"] or end_reason
@@ -3081,6 +3085,7 @@ async def complete_chat_session(
     session_row["status"] = "CLOSED"
     session_row["end_reason"] = reason
     session_row["ended_at"] = datetime.now(UTC)
+    await schedule_evaluation(db, session_id, reason=str(reason).lower())
 
     ended_at = session_row.get("ended_at")
     ended_str = (

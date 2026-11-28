@@ -93,6 +93,8 @@ EXEMPT = {
     "agents/planner/selection.py": ("sqlalchemy",),
     "agents/planner/entry_gate.py": ("sqlalchemy",),
     "agents/evaluator/report.py": ("sqlalchemy",),
+    # The candidate's report notifications are written in the report's transaction.
+    "agents/evaluator/report_notifications.py": ("sqlalchemy",),
     "agents/evaluator/grading_cache.py": ("sqlalchemy",),
     "agents/evaluator/answer_outcome.py": ("sqlalchemy",),
     "memory/candidate_memory.py": ("sqlalchemy",),

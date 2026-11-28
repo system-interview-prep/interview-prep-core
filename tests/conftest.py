@@ -102,6 +102,27 @@ def _no_live_interview_model(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_real_broker_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test must never send a Celery task to the developer's RabbitMQ.
+
+    On 28/11 the session reaper's tests, run with a mocked database, queued
+    grading for the doubles' ids ("abandoned-1"); the dev broker is reachable
+    from the host, so the real ``worker-interview`` received them and crashed
+    on the job table's foreign key. The dispatchers are replaced with
+    recorders; tests of the dispatch itself patch these names again.
+    """
+    from src.modules.interviews.jobs import evaluation_job
+    from src.workers.celery_app import celery_app
+
+    monkeypatch.setattr(evaluation_job, "enqueue_evaluation", lambda session_id: True)
+    # The memory dispatcher is tested through send_task itself: block the
+    # broker one level down, where a test's own patch still takes precedence.
+    monkeypatch.setattr(
+        celery_app, "send_task", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("broker blocked in tests"))
+    )
+
+
+@pytest.fixture(autouse=True)
 def _trace_logs_in_tmp(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
     """Keep test traces out of the developer's trace-logs/.
 
