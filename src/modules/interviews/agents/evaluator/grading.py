@@ -18,6 +18,7 @@ from src.modules.interviews.agents.evaluator.answer_outcome import ANSWERED, NOT
 from src.modules.interviews.agents.evaluator.rubric_grading import (
     COVERED,
     INCORRECT,
+    MISSING,
     PARTIAL,
     ChecklistOutputError,
     checklist_score,
@@ -73,6 +74,21 @@ class VerdictCache(Protocol):
     async def get(self, key: str) -> dict | None: ...
 
     async def set(self, key: str, verdict: dict) -> None: ...
+
+
+def _no_attempt_as_missing(vote: dict, expected: list) -> dict:
+    """A NO_ATTEMPT vote with no point list labels every point MISSING.
+
+    For "em không rõ, em bỏ qua được không?" the grader rightly answers
+    NO_ATTEMPT and often leaves ``points`` empty: there is nothing to label.
+    The checklist validator refused that as unlabelled output, so all votes
+    failed, the session could never be graded and the candidate saw "the
+    grader is busy" on every retry. Only NO_ATTEMPT is read this way; an
+    ANSWERED vote with no points is still unusable output.
+    """
+    if str(vote.get("answer_status") or "").upper() != "NO_ATTEMPT" or vote.get("points"):
+        return vote
+    return {**vote, "points": [{"stable_key": p.key, "status": MISSING, "quote": ""} for p in expected]}
 
 
 def _neutralise_tags(answer: str) -> str:
@@ -420,6 +436,7 @@ class InterviewEvaluationEngine:
             votes = []
             for vote in raw_votes:
                 if isinstance(vote, dict):
+                    vote = _no_attempt_as_missing(vote, expected)
                     try:
                         validate_checklist(vote.get("points"), expected, answer)
                     except ChecklistOutputError:
@@ -461,6 +478,28 @@ class InterviewEvaluationEngine:
             outcome=ANSWERED,
         )
 
+    @staticmethod
+    def _holistic_score(data: dict) -> float | None:
+        """The grader's score as a number, or None when the verdict is unusable.
+
+        A number may arrive as a string ("8.5", "8,5/10"). NO_ATTEMPT and
+        UNINTELLIGIBLE carry no score by policy (code sets 0 for them), so a
+        grader that leaves the number out of such a verdict is still read: the
+        same prompt gets the same omission on every retry, and refusing it
+        failed the whole report for an answer that was simply "không biết".
+        """
+        raw = data.get("score")
+        number: float | None = None
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            number = float(raw)
+        elif isinstance(raw, str):
+            match = re.search(r"-?\d+(?:[.,]\d+)?", raw)
+            number = float(match.group().replace(",", ".")) if match else None
+        status = str(data.get("answer_status") or "").upper()
+        if number is None and status in ("NO_ATTEMPT", "UNINTELLIGIBLE"):
+            number = 0.0
+        return number
+
     async def _grade_holistic(self, turn_input: TurnEvaluationInput, *, is_vi: bool) -> TurnEvaluationResult:
         """Questions without expected points: the grader's score, with quotes verified."""
         instructions, user_content = self.get_turn_evaluation_prompt(turn_input, is_vi=is_vi)
@@ -476,7 +515,7 @@ class InterviewEvaluationEngine:
         )
 
         # No usable score means the grader failed; never invent a midpoint.
-        if "score" not in data:
+        if self._holistic_score(data) is None:
             raise ValueError("Grader response has no score")
         if (
             str(data.get("answer_status") or "").upper() == "UNINTELLIGIBLE"
@@ -493,9 +532,9 @@ class InterviewEvaluationEngine:
             again = await self._ask_grader(
                 instructions + READABLE_NOTE, user_content
             )
-            if isinstance(again, dict) and "score" in again:
+            if isinstance(again, dict) and self._holistic_score(again) is not None:
                 data = again
-        score = max(0.0, min(10.0, float(data["score"])))
+        score = max(0.0, min(10.0, self._holistic_score(data) or 0.0))
         await self._store_verdict(store_key, data)
         answer_status = str(data.get("answer_status") or "").upper()
         if answer_status == "UNINTELLIGIBLE" and turn_input.source_modality == "VOICE":

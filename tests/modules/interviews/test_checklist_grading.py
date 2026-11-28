@@ -287,6 +287,21 @@ async def test_no_attempt_without_evidence_is_a_skip():
     assert (result.outcome, result.score) == ("SKIPPED", 0.0)
 
 
+@pytest.mark.asyncio
+async def test_no_attempt_with_an_empty_point_list_is_a_skip_not_a_grading_failure():
+    # Real session 591348ab: "em không rõ, em có thể bỏ qua được không?" -> the grader
+    # answered NO_ATTEMPT with "points": [] on every vote and grading failed forever.
+    grader, cache = _Grader({"answer_status": "NO_ATTEMPT", "points": [], "feedback": "Chưa trả lời."}), _MemoryCache()
+    result = await InterviewEvaluationEngine(llm_client=grader, verdict_cache=cache).evaluate_turn(
+        _turn(answer="Dạ em không rõ được phần này, em có thể bỏ qua được không?")
+    )
+    assert result.graded is not False
+    assert (result.outcome, result.score) == ("SKIPPED", 0.0)
+    assert {p["status"] for p in result.rubric_points} == {MISSING}
+    assert grader.calls == InterviewEvaluationEngine.CHECKLIST_VOTES  # no retry round needed
+    assert len(cache.store) == 1
+
+
 def test_prompt_asks_for_labels_and_quotes_but_no_score():
     instructions, user_content = InterviewEvaluationEngine().get_checklist_prompt(_turn())
     assert '"score"' not in instructions
