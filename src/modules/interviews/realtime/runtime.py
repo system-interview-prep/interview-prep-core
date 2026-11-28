@@ -62,6 +62,8 @@ from src.modules.interviews.realtime.stt.transcript_quality import process_trans
 from src.modules.interviews.realtime.tts.provider import tts_provider_config
 from src.modules.interviews.realtime.tts.cache import GrowingClip, SpeechAudioCache, SpeechClip
 from src.modules.interviews.realtime.tts.vieneu import VieNeuTTS
+from src.modules.interviews.vision.contracts import FEATURE_TOPIC as VISION_FEATURE_TOPIC
+from src.modules.interviews.vision.session_service import VisionSessionService
 
 def _project_root() -> Path:
     """The directory that holds ``src/``, found by walking up from this file.
@@ -1077,6 +1079,15 @@ class VoiceLabAgent(Agent):
                     reliable=True,
                     topic="intervia.session",
                 )
+        if is_terminal:
+            # The room's camera feedback scores the closing as its own smile
+            # window (interviews/vision/); it starts with this line.
+            with contextlib.suppress(Exception):
+                await self._room.local_participant.publish_data(
+                    json.dumps({"type": "interview.closing", "sessionId": self._session_id}),
+                    reliable=True,
+                    topic="intervia.session",
+                )
         # A nudge or filler still playing must not delay the interviewer.
         self._interrupt_filler()
         speech = self.speak(
@@ -1561,7 +1572,27 @@ async def voice_lab_session(ctx: agents.JobContext) -> None:
     # Voice-room state and incidents for the admin view; never blocks the call.
     voice_events = VoiceEventReporter(post_voice_events)
 
+    # Camera feedback (interviews/vision/): the room sends normalized features,
+    # this process buffers and scores them, Core stores the summary. Off unless
+    # enabled; a failure here never touches the voice interview.
+    vision: VisionSessionService | None = None
+    if _bool_env("INTERVIEW_VISION_ENABLED", False):
+        async def post_vision(summary: dict) -> None:
+            response = await runtime_client.post(
+                "/ai/voice-lab/livekit/runtime/vision", json={"assessment": summary}, timeout=5.0
+            )
+            response.raise_for_status()
+
+        vision = VisionSessionService(
+            poster=post_vision, flush_interval=_float_env("INTERVIEW_VISION_FLUSH_SECONDS", 15.0)
+        )
+        vision.start()
+
     async def close_runtime_client(_reason: str) -> None:
+        if vision is not None:
+            # The final summary, before the authenticated client closes.
+            with contextlib.suppress(Exception):
+                await vision.aclose()
         with contextlib.suppress(Exception):
             await voice_events.aclose()
         await runtime_client.aclose()
@@ -2014,7 +2045,13 @@ async def voice_lab_session(ctx: agents.JobContext) -> None:
 
     @ctx.room.on("data_received")
     def on_data_received(packet) -> None:
-        if getattr(packet, "topic", None) != "intervia.answer":
+        topic = getattr(packet, "topic", None)
+        if topic == VISION_FEATURE_TOPIC:
+            # Parse and buffer only; scoring runs on the vision flush task.
+            if vision is not None:
+                vision.handle_message(bytes(packet.data))
+            return
+        if topic != "intervia.answer":
             return
         try:
             message = json.loads(bytes(packet.data).decode("utf-8"))

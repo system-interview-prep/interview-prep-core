@@ -28,6 +28,7 @@ from src.modules.interviews.admin import interviewer_playbook
 from src.modules.interviews.realtime.anticipation.validator import PreviewKey, validate_preview
 from src.modules.interviews.session import preview_authority
 from src.modules.interviews.realtime.events import VOICE_EVENTS, sanitize_fields
+from src.modules.interviews.vision.repository import save_vision_assessment, validate_summary
 from src.modules.interviews.api.rate_limit import interview_rate_limiter
 from src.modules.interviews.session.chat_runtime import build_session_state_from_db
 from src.modules.interviews.session.voice_facade import (
@@ -810,6 +811,28 @@ async def record_livekit_runtime_events(
             **fields,
         )
     return {"accepted": len(accepted)}
+
+
+class VoiceRuntimeVision(BaseModel):
+    assessment: dict[str, Any]
+
+
+@router.post("/livekit/runtime/vision", status_code=202)
+async def record_livekit_runtime_vision(
+    payload: VoiceRuntimeVision,
+    claims: dict[str, str] = Depends(_voice_runtime_claims),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """The camera feedback summary computed by the agent (interviews/vision/).
+
+    The session comes from the runtime credential, never from the body. Only
+    the aggregate summary is stored; the browser never reaches this endpoint.
+    """
+    summary = validate_summary(payload.assessment)
+    if summary is None:
+        raise HTTPException(status_code=422, detail="Invalid vision assessment")
+    stored = await save_vision_assessment(db, claims["session_id"], summary)
+    return {"stored": stored}
 
 
 @router.post("/livekit-token")

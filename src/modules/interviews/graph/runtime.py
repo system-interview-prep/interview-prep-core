@@ -19,6 +19,7 @@ from src.modules.interviews.session.chat_runtime import (
 )
 from src.modules.interviews.question_bank.suggestions import enqueue_session_question_suggestions
 from src.modules.interviews.session.spoken_questions import add_spoken_versions
+from src.modules.interviews.vision.repository import attach_vision_assessment
 from src.modules.interviews.agents.evaluator.report import (
     evaluate_closed_session,
     get_session_evaluation,
@@ -141,7 +142,9 @@ def database_operations(
             if await extraction_job.mark_queued(db, session_id) is not None:
                 if not extraction_job.enqueue_memory_extraction(session_id):
                     await candidate_memory.extract_after_session(db, session_id, evaluation=result)
-        return result
+        # Camera feedback travels beside the answer report, after memory
+        # extraction has read the report: it never feeds grading or memory.
+        return await attach_vision_assessment(db, session_id, result)
 
     return {
         "prepare": prepare,

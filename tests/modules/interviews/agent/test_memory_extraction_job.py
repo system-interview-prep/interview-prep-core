@@ -29,6 +29,11 @@ REPORT = {"overall_score": 7.5, "competency_scores": [{"name": "Redis", "score":
 STORE = object()  # the job never touches the store itself; extraction does
 
 
+class _NoVision:
+    def scalar_one_or_none(self):
+        return None
+
+
 class _Rows:
     def __init__(self, rows: list[dict]) -> None:
         self._rows = rows
@@ -101,6 +106,9 @@ class _DB:
         if "FROM interview_evaluations e" in sql:
             self.log.append("reconcile_query")
             return _Rows(self.rows)
+        if "metadata -> 'vision_assessment'" in sql:
+            # score attaches the camera summary after memory extraction; none stored here.
+            return _NoVision()
         raise AssertionError(sql)
 
     async def commit(self) -> None:

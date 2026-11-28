@@ -16,6 +16,7 @@ from src.core.trace_logging import trace_event
 from src.infrastructure.database import get_db
 from src.modules.interviews.api.rate_limit import interview_rate_limiter
 from src.modules.interviews.graph.runtime import database_operations, run_interview_command
+from src.modules.interviews.vision.repository import attach_vision_assessment
 from src.modules.interviews.session.chat_runtime import (
     ChatRuntimeError,
     get_chat_runtime,
@@ -1401,6 +1402,7 @@ async def get_session_evaluation_endpoint(
     eval_data = await get_session_evaluation(db=db, session_id=session["id"])
     if not eval_data:
         raise HTTPException(status_code=404, detail="Phiên phỏng vấn chưa có kết quả đánh giá.")
+    eval_data = await attach_vision_assessment(db, str(session["id"]), eval_data)
     return _candidate_evaluation_view(eval_data)
 
 

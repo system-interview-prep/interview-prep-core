@@ -37,14 +37,22 @@ async def test_get_evaluation_never_returns_a_hiring_verdict(monkeypatch: pytest
     async def stored_evaluation(*, db, session_id):
         return {"sessionId": session_id, "overallScore": 4.0, "decisionRecommendation": "REJECT"}
 
+    async def with_vision(_db, _sid, report):
+        return {**report, "vision_assessment": {"status": "scored", "score": 70.0}}
+
     monkeypatch.setattr(interview_router, "_owned_session", owned)
     monkeypatch.setattr(interview_router, "get_session_evaluation", stored_evaluation)
+    monkeypatch.setattr(interview_router, "attach_vision_assessment", with_vision)
 
     body = await interview_router.get_session_evaluation_endpoint(
         session_id="ses-1", user={"sub": "user-a", "roles": []}, db=object()
     )
 
-    assert body == {"sessionId": "ses-1", "overallScore": 4.0}
+    # The camera summary rides beside the report; the hiring verdict is still removed.
+    assert body == {
+        "sessionId": "ses-1", "overallScore": 4.0,
+        "vision_assessment": {"status": "scored", "score": 70.0},
+    }
 
 
 class _CapturingDb:
