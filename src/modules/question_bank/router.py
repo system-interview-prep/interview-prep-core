@@ -37,6 +37,7 @@ from src.modules.question_bank.service import QuestionBankService
 from src.modules.question_bank.trust import (
     CALIBRATION_MIN_SAMPLE,
     INITIAL,
+    REVIEW_CHECKLIST,
     TIER_BY_NAME,
     tier_name,
     trust_tier_sql,
@@ -51,6 +52,7 @@ class RetireQuestionsRequest(BaseModel):
 
 class VerifyRequest(BaseModel):
     comment: str | None = Field(default=None, max_length=2000)
+    checklist: dict = Field(default_factory=dict)
 
 
 # The approved wording candidates hear in a Vietnamese session (question_localizations);
@@ -421,7 +423,7 @@ async def work_summary(
 async def _reviews(db: AsyncSession, version_id: object) -> list[dict]:
     rows = await db.execute(
         text(
-            "SELECT r.id, r.reviewer_id, r.review_type, r.decision, r.comment, r.reviewed_at, "
+            "SELECT r.id, r.reviewer_id, r.review_type, r.decision, r.comment, r.reviewed_at, r.checklist, "
             "u.name AS reviewer_name, u.email AS reviewer_email "
             "FROM question_reviews r LEFT JOIN users u ON CAST(u.id AS TEXT) = r.reviewer_id "
             "WHERE r.question_version_id = :version_id ORDER BY r.reviewed_at"
@@ -436,6 +438,10 @@ async def _reviews(db: AsyncSession, version_id: object) -> list[dict]:
             "reviewType": row["review_type"],
             "decision": row["decision"],
             "comment": row["comment"],
+            # Items the reviewer left unticked: why a question was sent back or rejected.
+            "unconfirmed": [
+                key for key in REVIEW_CHECKLIST if (row["checklist"] or {}).get(key) is False
+            ],
             "reviewedAt": row["reviewed_at"].isoformat() if row["reviewed_at"] else None,
         }
         for row in rows.mappings().all()
@@ -504,6 +510,7 @@ async def get_question(
         trust_tier=item["trust_tier"],
     )
     summary["reviewTypes"] = list(REVIEW_TYPES)
+    summary["reviewChecklist"] = list(REVIEW_CHECKLIST)
     return summary
 
 
@@ -706,7 +713,8 @@ async def verify(
 ) -> dict:
     """A person vouches for an approved version nobody reviewed (the seeded bank)."""
     review_record = await QuestionBankService(db).verify(
-        version_id, str(actor["sub"]), payload.comment if payload else None
+        version_id, str(actor["sub"]), payload.comment if payload else None,
+        payload.checklist if payload else None,
     )
     await db.commit()
     await record_admin_action(db, actor, "VERIFY_QUESTION", target_id=version_id)

@@ -23,6 +23,7 @@ from src.modules.question_bank.schemas import (
     ReviewRequest,
 )
 from src.modules.question_bank.service import QuestionBankService
+from src.modules.question_bank.trust import REVIEW_CHECKLIST
 
 pytestmark = pytest.mark.skipif(
     os.getenv("RUN_DB_INTEGRATION_TESTS") != "1",
@@ -36,6 +37,9 @@ async def _fresh_pool():
     await engine.dispose()
     yield
     await engine.dispose()
+
+
+CONFIRMED = dict.fromkeys(REVIEW_CHECKLIST, True)
 
 
 def _criterion(key: str, weight: str) -> dict:
@@ -104,7 +108,9 @@ async def test_authored_question_reaches_selector_for_skill_and_career_targets()
                 }),
             )
             await service.submit(draft.id, author)
-            approve_review = ReviewRequest.model_validate({"reviewType": "CONTENT", "decision": "APPROVE"})
+            approve_review = ReviewRequest.model_validate(
+                {"reviewType": "CONTENT", "decision": "APPROVE", "checklist": CONFIRMED}
+            )
             await service.record_review(draft.id, reviewer, approve_review)
             approved = await service.approve(draft.id, approver, "qb-approval-v1")
             assert approved.status == "APPROVED"
@@ -305,7 +311,9 @@ async def test_revision_replaces_the_approved_version_only_once_approved() -> No
 
             author, reviewer = str(uuid4()), str(uuid4())
             service = QuestionBankService(db)
-            review = ReviewRequest.model_validate({"reviewType": "CONTENT", "decision": "APPROVE"})
+            review = ReviewRequest.model_validate(
+                {"reviewType": "CONTENT", "decision": "APPROVE", "checklist": CONFIRMED}
+            )
 
             async def approve(version_id):
                 await service.submit(version_id, author)

@@ -11,13 +11,18 @@ from src.modules.question_bank.permissions import version_actions
 from src.modules.question_bank.service import QuestionBankService
 from src.modules.question_bank.trust import (
     CALIBRATION_MIN_SAMPLE,
+    REVIEW_CHECKLIST,
+    clean_checklist,
     tier_name,
     trust_summary,
     trust_tier_sql,
     trust_tiers,
+    unconfirmed_items,
 )
 from tests.modules.interviews.test_question_fallback import _db, rollback_db  # noqa: F401
 from tests.modules.interviews.test_question_selector import candidate
+
+CONFIRMED = dict.fromkeys(REVIEW_CHECKLIST, True)
 
 
 def test_tier_names_and_summary() -> None:
@@ -32,6 +37,15 @@ def test_tier_sql_needs_no_bound_parameter() -> None:
     sql = trust_tier_sql("v")
     assert ":" not in sql and "%" not in sql
     assert "v.status" in sql and f">= {CALIBRATION_MIN_SAMPLE}" in sql
+
+
+def test_a_person_cannot_vouch_with_an_unticked_item() -> None:
+    assert unconfirmed_items(CONFIRMED) == []
+    assert unconfirmed_items(None) == list(REVIEW_CHECKLIST)
+    # Only a literal true counts, and unknown keys are not stored.
+    partly = {**CONFIRMED, "on_skill": False, "right_level": "yes", "extra": True}
+    assert unconfirmed_items(partly) == ["on_skill", "right_level"]
+    assert "extra" not in clean_checklist(partly) and clean_checklist(partly)["on_skill"] is False
 
 
 def _verify(status="APPROVED", created_by="other", roles=("ADMIN",), tier=1):
@@ -96,14 +110,20 @@ async def test_review_and_calibration_move_a_seeded_question_up(rollback_db) -> 
     service = QuestionBankService(rollback_db)
     admin = str(uuid4())
     with pytest.raises(HTTPException) as own:
-        await service.verify(version_id, "system-seed")
+        await service.verify(version_id, "system-seed", checklist=CONFIRMED)
     assert own.value.status_code == 403
 
-    review = await service.verify(version_id, admin, "Đã đọc và đồng ý.")
+    with pytest.raises(HTTPException) as unticked:
+        await service.verify(version_id, admin, checklist={**CONFIRMED, "discriminates": False})
+    assert unticked.value.status_code == 422 and "discriminates" in unticked.value.detail
+    assert await tier() == "initial"
+
+    review = await service.verify(version_id, admin, "Đã đọc và đồng ý.", CONFIRMED)
+    assert review.checklist == CONFIRMED
     assert review.review_type == "VERIFICATION" and review.decision == "APPROVE"
     assert await tier() == "reviewed"
     with pytest.raises(HTTPException) as again:
-        await service.verify(version_id, str(uuid4()))
+        await service.verify(version_id, str(uuid4()), checklist=CONFIRMED)
     assert again.value.status_code == 409
 
     async def calibrate(sample: int) -> None:
@@ -142,5 +162,5 @@ async def test_a_draft_cannot_be_verified(rollback_db) -> None:  # noqa: F811
     if version_id is None:
         pytest.skip("no version in review in this database")
     with pytest.raises(HTTPException) as raised:
-        await QuestionBankService(rollback_db).verify(version_id, str(uuid4()))
+        await QuestionBankService(rollback_db).verify(version_id, str(uuid4()), checklist=CONFIRMED)
     assert raised.value.status_code == 409

@@ -39,6 +39,24 @@ GENERATED, INITIAL, REVIEWED, CALIBRATED = 0, 1, 2, 3
 TIER_NAMES = {GENERATED: "generated", INITIAL: "initial", REVIEWED: "reviewed", CALIBRATED: "calibrated"}
 TIER_BY_NAME = {name: tier for tier, name in TIER_NAMES.items()}
 
+# What a person confirms before vouching for a question (an APPROVE review or a
+# verification). The automatic gate only shows a generated question is not
+# broken; these are the judgements it cannot make. Stored on the review, so a
+# rejection keeps which of them failed.
+REVIEW_CHECKLIST = ("answerable", "on_skill", "right_level", "discriminates", "rubric_fits")
+
+
+def clean_checklist(checklist: Any) -> dict[str, bool]:
+    """The known items of a submitted checklist; anything else is dropped."""
+    source = checklist if isinstance(checklist, dict) else {}
+    return {key: source[key] is True for key in REVIEW_CHECKLIST if key in source}
+
+
+def unconfirmed_items(checklist: Any) -> list[str]:
+    """Checklist items not ticked; a person cannot approve while any remain."""
+    confirmed = clean_checklist(checklist)
+    return [key for key in REVIEW_CHECKLIST if not confirmed.get(key)]
+
 _PREFIX_LENGTH = len(SYSTEM_ACTOR_PREFIX)
 
 
