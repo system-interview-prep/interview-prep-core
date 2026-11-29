@@ -54,10 +54,9 @@ async def resolve_resume(db: AsyncSession, cv_id: str, *, owner_id: str | None) 
                 update={"raw_text": row["raw_text"] or ""}
             )
         except Exception as err:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Dữ liệu phân tích CV không hợp lệ: {err}",
-            ) from err
+            # Never the pydantic text: it quotes field paths and CV values.
+            logger.warning("CV %s: stored parsed_data does not validate: %s", cv_id, err)
+            raise HTTPException(status_code=422, detail="Dữ liệu phân tích CV không hợp lệ.") from err
     raise HTTPException(
         status_code=400,
         detail=f"CV '{cv_id}' chưa hoàn thành bóc tách hoặc thiếu dữ liệu phân tích.",

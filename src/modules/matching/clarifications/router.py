@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.http_errors import safe_detail
 from src.core.security import current_user
 from src.core.trace_logging import trace_event
 from src.infrastructure.database import get_db
@@ -248,7 +249,7 @@ async def rescore_after_clarifications(
         try:
             result = await rescore_match_with_clarification_answers(payload)
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=safe_detail(exc)) from exc
         run_tracking.emit_match_completed(result.final_match_result)
     return result
 
@@ -296,7 +297,7 @@ async def rescore_after_clarifications_by_ids(
                 },
             )
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=safe_detail(exc)) from exc
         run_tracking.emit_match_completed(result.final_match_result)
     await persist_candidate_fit(db, user=user, result=result.final_match_result)
     await storage.save_answers(

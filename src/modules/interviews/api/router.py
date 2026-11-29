@@ -13,6 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import current_user
+from src.core.http_errors import safe_detail
 from src.core.trace_logging import trace_event
 from src.infrastructure.database import get_db
 from src.modules.interviews.api.rate_limit import interview_rate_limiter
@@ -755,7 +756,7 @@ async def build_interview_plan(
             duration_ms=round((time.monotonic() - started_at) * 1000),
         )
         await db.rollback()
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=safe_detail(exc)) from exc
     except Exception as exc:
         trace_event(
             "interviewer",
@@ -842,7 +843,7 @@ async def select_interview_questions(
             duration_ms=round((time.monotonic() - started_at) * 1000),
         )
         await db.rollback()
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=safe_detail(exc)) from exc
     except Exception as exc:
         trace_event(
             "interviewer",
@@ -970,7 +971,7 @@ async def answer_interview_turn(
             duration_ms=round((time.monotonic() - started_at) * 1000),
         )
         await db.rollback()
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=safe_detail(exc)) from exc
     except TurnStateError as exc:
         trace_event(
             "interviewer",
@@ -1176,7 +1177,7 @@ async def send_chat(
         await db.rollback()
         if str(exc) != "EVENT_ID_PAYLOAD_MISMATCH":
             await mark_failed_message()
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=safe_detail(exc)) from exc
     except ChatRuntimeError as exc:
         trace_event(
             "interviewer",
@@ -1232,7 +1233,7 @@ async def send_video_transcript(
         )
     except ValueError as exc:
         await db.rollback()
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=safe_detail(exc)) from exc
     except ChatRuntimeError as exc:
         await db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
