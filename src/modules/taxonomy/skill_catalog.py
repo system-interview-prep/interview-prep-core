@@ -404,6 +404,13 @@ SKILL_CATALOG: dict[str, SkillEntry] = {
     ),
     "skill-websocket": SkillEntry("WebSocket", ("websocket", "websockets", "web socket"), ("skill-http",)),
     "skill-scala": SkillEntry("Scala", ("scala",)),
+    "skill-operating-systems": SkillEntry(
+        "Operating Systems", ("operating systems", "operating system", "hệ điều hành")
+    ),
+    "skill-programming-fundamentals": SkillEntry(
+        "Programming Fundamentals", ("programming fundamentals", "lập trình căn bản", "lập trình cơ bản")
+    ),
+    "skill-cloud-computing": SkillEntry("Cloud Computing", ("cloud computing", "điện toán đám mây")),
     "skill-load-balancing": SkillEntry("Load Balancing", ("load balancing", "load balancer")),
     "skill-site-reliability": SkillEntry(
         "Site Reliability Engineering", ("site reliability", "sre", "high availability")
