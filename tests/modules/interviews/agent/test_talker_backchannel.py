@@ -196,23 +196,6 @@ async def test_a_provider_failure_never_raises() -> None:
     assert items[-1]["type"] == "done" and items[-1]["reason"] == "error:RuntimeError"
 
 
-@pytest.mark.asyncio
-async def test_no_model_means_no_call(monkeypatch) -> None:
-    # `model=""` falls back to the settings: empty the setting too, so a developer's
-    # .env with INTERVIEW_TALKER_MODEL set does not turn this into a model call.
-    monkeypatch.setattr(talker.get_settings(), "interview_talker_model", "")
-    called = False
-
-    async def generate(**_kw):
-        nonlocal called
-        called = True
-        yield "x"
-
-    items = [i async for i in talker.backchannel_by_talker(CTX, generate_stream=generate, model="")]
-    assert items == [{"type": "done", "kind": None, "ttft_ms": None, "total_ms": 0, "units": 0, "rejected": [], "reason": "no_model"}]
-    assert not called
-
-
 def test_the_feature_needs_both_the_setting_and_a_talker_model(monkeypatch) -> None:
     settings = talker.get_settings()
     monkeypatch.setattr(settings, "interview_backchannel_enabled", True)

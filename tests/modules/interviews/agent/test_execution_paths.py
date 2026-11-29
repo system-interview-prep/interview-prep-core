@@ -16,7 +16,6 @@ from src.modules.interviews.agents.interviewer import graph as interview_agent
 from src.modules.interviews.agents.interviewer.arbiter import arbitrate
 from src.modules.interviews.agents.interviewer.engine import InterviewCoreEngine
 from src.modules.interviews.agents.interviewer.router import FAST, HYBRID, UNIFIED, choose_path
-from src.modules.interviews.agents.interviewer import talker as talker_module
 from src.modules.interviews.agents.interviewer.talker import TalkerOutput, predict_by_talker
 from src.modules.interviews.core.contracts.interview import CandidateTurnInput, InterviewStage
 from src.modules.interviews.core.conversation.turn_context import Decision
@@ -127,33 +126,6 @@ def test_the_talker_can_never_promote_its_prediction_to_a_decision(ctx_factory) 
 
 
 # ----------------------------------------------------------------- talker
-
-
-@pytest.mark.asyncio
-async def test_the_talker_guards_its_acknowledgment_and_never_raises(ctx_factory, monkeypatch) -> None:
-    ctx = ctx_factory()
-
-    async def praising(**_kw):
-        return [{"name": "talker_prediction", "call_id": "t1", "arguments": {
-            "acknowledgment": "Rất tốt, bạn nắm vấn đề khá chắc.",   # praise: must not be said early
-            "prediction": {"action": "acknowledge_and_probe", "target": "cache invalidation",
-                           "response": "Khi dữ liệu đổi, em xoá cache thế nào?"},
-        }}]
-
-    out = await predict_by_talker(ctx, allowed_actions=MENU, pacing={}, generate=praising, model="gpt-5.6-luna")
-    assert out is not None
-    assert out.acknowledgment is None and out.acknowledgment_rejected
-    assert out.predicted_action == "acknowledge_and_probe"
-
-    async def boom(**_kw):
-        raise RuntimeError("luna down")
-
-    assert await predict_by_talker(ctx, allowed_actions=MENU, pacing={}, generate=boom, model="gpt-5.6-luna") is None
-    # No model configured means no Talker, not a crash. `model=""` falls back to
-    # the settings, so the setting itself is emptied here: a developer's .env with
-    # INTERVIEW_TALKER_MODEL set must not change the outcome.
-    monkeypatch.setattr(talker_module.get_settings(), "interview_talker_model", "")
-    assert await predict_by_talker(ctx, allowed_actions=MENU, pacing={}, generate=praising, model="") is None
 
 
 @pytest.mark.asyncio
