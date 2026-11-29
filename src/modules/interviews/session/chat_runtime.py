@@ -60,6 +60,7 @@ from src.modules.interviews.core.conversation.turn_engine import (
     pacing_seconds,
     validate_probe_text,
 )
+from src.modules.interviews.core.contracts.candidate_view import candidate_message_metadata
 from src.modules.interviews.core.contracts.interview import (
     CandidateTurnInput,
     InterviewStage,
@@ -657,7 +658,8 @@ def _message_payload(row: dict[str, Any]) -> dict[str, Any]:
         "turnId": row.get("turn_id"),
         "sequence": row.get("sequence", 1),
         "content": row.get("content", ""),
-        "metadata": row.get("metadata") or {},
+        # Candidate-facing: the engine's verdict and provenance stay in the row.
+        "metadata": candidate_message_metadata(row.get("metadata")),
         "clientMessageId": row.get("client_message_id"),
         "createdAt": created_str,
     }

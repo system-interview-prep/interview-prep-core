@@ -73,3 +73,41 @@ def candidate_question_view(snapshot: dict[str, Any] | None) -> dict[str, Any]:
     if isinstance(target, dict):
         out["target"] = {k: v for k, v in target.items() if k in _TARGET_KEYS}
     return out
+
+
+#: Keys of ``interview_chat_messages.metadata`` the room may read: UI state the
+#: candidate already lives through (turn position, stage, whether an answer is
+#: being processed, their own telemetry). Never the engine's verdict on the
+#: answer (``missingAspect``, ``probeKind``), nor where the wording came from
+#: (``generatedBy``, ``speechPlan``) -- those stay in the row for the admin
+#: pages and the progress view.
+CANDIDATE_MESSAGE_METADATA_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "opening",
+        "turnIndex",
+        "stage",
+        "competency",
+        "icebreaker",
+        "awaitingIcebreaker",
+        "icebreakerConsumed",
+        "awaitingCandidateAck",
+        "transitionTopic",
+        "warmupContinuation",
+        "repeatRequest",
+        "candidateQuestionIntent",
+        "is_qna_answer",
+        "purpose",
+        "project_name",
+        "project_id",
+        "telemetry",
+        "previousAnswer",
+        "processingStatus",
+    }
+)
+
+
+def candidate_message_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
+    """The candidate-facing projection of one chat message's metadata."""
+    if not metadata:
+        return {}
+    return {key: value for key, value in metadata.items() if key in CANDIDATE_MESSAGE_METADATA_KEYS}

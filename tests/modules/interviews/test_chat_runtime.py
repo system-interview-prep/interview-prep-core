@@ -3039,3 +3039,30 @@ async def test_a_failed_turn_does_not_lock_the_session(mock_session_data, monkey
         )
     assert res["assistantResponse"]["content"]
     assert calls["n"] == 2
+
+
+def test_message_payload_keeps_the_engine_verdict_out_of_the_room():
+    """S2: missingAspect / probeKind / speechPlan stay in the row for admin and progress."""
+    from src.modules.interviews.session.chat_runtime import _message_payload
+
+    payload = _message_payload(
+        {
+            "id": "m1",
+            "session_id": "s1",
+            "role": "assistant",
+            "message_type": "PROBE",
+            "turn_id": "t1",
+            "sequence": 3,
+            "content": "Bạn đo độ trễ bằng cách nào?",
+            "metadata": {
+                "missingAspect": "chưa nêu cách đo độ trễ",
+                "probeKind": "gap",
+                "generatedBy": "llm",
+                "speechPlan": {"question": "llm"},
+                "turnIndex": 1,
+                "stage": "DEEP_DIVE",
+            },
+            "created_at": None,
+        }
+    )
+    assert payload["metadata"] == {"turnIndex": 1, "stage": "DEEP_DIVE"}

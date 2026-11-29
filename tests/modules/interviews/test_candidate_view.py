@@ -122,3 +122,28 @@ async def test_read_frozen_turns_defaults_to_the_candidate_projection():
     assert ANSWER_KEYS.isdisjoint(candidate[0]["question"])
     assert candidate[0]["question"]["questionText"] == FULL_SNAPSHOT["questionText"]
     assert internal[0]["question"]["solutionCode"] == FULL_SNAPSHOT["solutionCode"]
+
+
+def test_message_metadata_hides_the_engine_verdict():
+    from src.modules.interviews.core.contracts.candidate_view import candidate_message_metadata
+
+    stored = {
+        "missingAspect": "chưa nêu cách đo độ trễ",
+        "probeKind": "gap",
+        "generatedBy": "llm",
+        "speechPlan": {"ack": "llm", "question": "bank"},
+        "is_qna_answer": True,
+        "turnIndex": 2,
+        "stage": "DEEP_DIVE",
+        "repeatRequest": True,
+        "telemetry": {"typingMs": 1200},
+    }
+    view = candidate_message_metadata(stored)
+    assert view == {
+        "is_qna_answer": True,
+        "turnIndex": 2,
+        "stage": "DEEP_DIVE",
+        "repeatRequest": True,
+        "telemetry": {"typingMs": 1200},
+    }
+    assert candidate_message_metadata(None) == {}
