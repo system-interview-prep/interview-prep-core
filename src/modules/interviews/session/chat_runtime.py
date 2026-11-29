@@ -294,6 +294,11 @@ async def _generate_wrap_text(*, purpose: str, context: str, is_vi: bool) -> str
         line = " ".join(str(value or "").split())
         if not line:
             raise ValueError("empty_wrap_text")
+        # The only spoken line that does not pass through the turn engine's
+        # guards: apply the leak check here, and close silently when it fails.
+        if reason := system_leak_reason(line):
+            trace_event("interviewer", "dialogue_line_rejected", purpose=purpose, reason=reason, text=line[:500])
+            raise ValueError(f"wrap_text_rejected:{reason}")
         trace_event("interviewer", "dialogue_line_generated", purpose=purpose, text=line[:500])
         return line
     except Exception as exc:

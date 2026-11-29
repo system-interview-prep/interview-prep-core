@@ -43,6 +43,7 @@ from src.modules.interviews.core.guardrails.output import (
     enforce_final_output_guards,
     qna_rejection_reason,
     system_probe_response,
+    system_leak_reason,
     new_terms,
 )
 from src.modules.interviews.core.guardrails.common import candidate_block, candidate_data_rule, canary_scope
@@ -450,8 +451,17 @@ class CoreTurnEngine:
     async def act_confirm_abort(self, ctx: TurnContext, decision: Decision) -> InterviewerTurnOutput:
         confirm_msg = await self._generate_interviewer_line(
             purpose="confirm_abort",
-            context=f"Ứng viên vừa nói: {ctx.candidate_text}\nHỏi họ có muốn kết thúc buổi phỏng vấn không.",
+            context=(
+                f"Ứng viên vừa nói:\n{candidate_block(ctx.candidate_text)}\n"
+                "Hỏi họ có muốn kết thúc buổi phỏng vấn không."
+            ),
             is_vi=ctx.is_vi,
+            reject=system_leak_reason,
+            fallback=(
+                "Bạn có muốn kết thúc buổi phỏng vấn tại đây không?"
+                if ctx.is_vi
+                else "Would you like to end the interview here?"
+            ),
         )
         return InterviewerTurnOutput(
             session_id=ctx.session_id,
@@ -546,7 +556,7 @@ class CoreTurnEngine:
         reply = str(decision.args.get("answer_text") or "") or await self._generate_interviewer_line(
             purpose=f"candidate_question_{candidate_question_intent}",
             context=(
-                f"Ứng viên hỏi: {ctx.candidate_text}\n"
+                f"Ứng viên hỏi:\n{candidate_block(ctx.candidate_text)}\n"
                 f"Vị trí: {state.get('job_title') or 'chưa rõ'}\n"
                 f"Thông tin JD: {state.get('job_description_text') or state.get('job_context') or 'không có'}\n"
                 f"Câu phỏng vấn đang chờ: {ctx.active_prompt}\n"
@@ -554,6 +564,12 @@ class CoreTurnEngine:
                 "và nhắc lại câu phỏng vấn đang chờ."
             ),
             is_vi=ctx.is_vi,
+            reject=system_leak_reason,
+            fallback=(
+                "Mình chưa có thông tin về điều đó. Chúng ta quay lại câu hỏi đang chờ nhé."
+                if ctx.is_vi
+                else "I don't have that information. Let's return to the question at hand."
+            ),
         )
         return InterviewerTurnOutput(
             session_id=ctx.session_id,
@@ -591,8 +607,17 @@ class CoreTurnEngine:
         # decider when present, so no second call is needed.
         reply = str(decision.args.get("redirect_text") or "") or await self._generate_interviewer_line(
             purpose="redirect_off_topic_answer",
-            context=f"Ứng viên vừa nói: {ctx.candidate_text}\nNhắc nhẹ rồi quay lại câu hỏi: {ctx.active_prompt}",
+            context=(
+                f"Ứng viên vừa nói:\n{candidate_block(ctx.candidate_text)}\n"
+                f"Nhắc nhẹ rồi quay lại câu hỏi: {ctx.active_prompt}"
+            ),
             is_vi=ctx.is_vi,
+            reject=system_leak_reason,
+            fallback=(
+                "Mình xin quay lại câu hỏi đang chờ nhé."
+                if ctx.is_vi
+                else "Let's come back to the question at hand."
+            ),
         )
         return InterviewerTurnOutput(
             session_id=ctx.session_id,
@@ -973,8 +998,17 @@ class CoreTurnEngine:
         if has_no_more_q or (not is_demo and time_remaining_seconds <= pacing_seconds(cutoff, session_seconds)):
             farewell = await self._generate_interviewer_line(
                 purpose="close_candidate_qna",
-                context=f"Ứng viên đã kết thúc phần hỏi đáp: {candidate_text}. Hãy khép lại buổi phỏng vấn.",
+                context=(
+                    f"Ứng viên đã kết thúc phần hỏi đáp:\n{candidate_block(candidate_text)}\n"
+                    "Hãy khép lại buổi phỏng vấn."
+                ),
                 is_vi=is_vi,
+                reject=system_leak_reason,
+                fallback=(
+                    "Cảm ơn bạn. Buổi phỏng vấn của chúng ta kết thúc tại đây."
+                    if is_vi
+                    else "Thank you. That brings our interview to a close."
+                ),
             )
             return self._terminate_session(
                 session_id=session_id,

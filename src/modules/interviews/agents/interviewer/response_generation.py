@@ -76,6 +76,9 @@ class InterviewResponseMixin:
             is_vi=is_vi, purpose=purpose, max_words=max_words
         )
         system_prompt += self._candidate_tone_instruction(is_vi=is_vi)
+        # The context may quote the candidate (abort, off-topic, their own
+        # question): it is data, and the session canary rides along.
+        system_prompt += "\n\n" + candidate_data_rule(is_vi)
         try:
             if hasattr(self.llm, "generate_text"):
                 raw = await self.llm.generate_text(
