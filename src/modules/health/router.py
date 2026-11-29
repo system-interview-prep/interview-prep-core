@@ -2,7 +2,6 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.config import get_settings
 from src.infrastructure.database import get_db
 
 router = APIRouter(tags=["health"])
@@ -26,14 +25,6 @@ async def interview_readiness(db: AsyncSession = Depends(get_db)) -> dict[str, o
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Interview database is unavailable") from exc
 
-    settings = get_settings()
-    livekit_configured = all(
-        (settings.livekit_url, settings.livekit_api_key, settings.livekit_api_secret)
-    )
-    return {
-        "status": "ready",
-        "database": "ok",
-        "legacyInterviewApiEnabled": settings.legacy_interview_api_enabled,
-        "voiceLabEnabled": settings.voice_lab_enabled,
-        "livekitConfigured": livekit_configured,
-    }
+    # Anonymous probe: liveness only. Which surfaces are enabled (legacy API,
+    # voice lab, LiveKit) is admin information, read from /admin/system.
+    return {"status": "ready", "database": "ok"}

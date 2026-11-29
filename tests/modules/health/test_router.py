@@ -26,7 +26,8 @@ async def test_interview_readiness_checks_database() -> None:
     db.execute.assert_awaited_once()
     assert result["status"] == "ready"
     assert result["database"] == "ok"
-    assert isinstance(result["livekitConfigured"], bool)
+    # Anonymous probe: no feature flags (S12), those are admin information.
+    assert set(result) == {"status", "database"}
 
 
 @pytest.mark.asyncio
