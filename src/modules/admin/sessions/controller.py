@@ -46,11 +46,17 @@ async def list_admin_sessions(
     report: str = Query("all", description="Report filter: all, graded, missing, open"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    start_date: datetime | None = Query(None, alias="start_date"),
+    end_date: datetime | None = Query(None, alias="end_date"),
+    job_profile_id: str | None = Query(None, max_length=36),
     _: dict = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    if start_date and end_date and start_date >= end_date:
+        raise HTTPException(status_code=422, detail="end_date must be later than start_date")
     return await list_sessions_view(
-        db, mode=mode, search=search, report=report, limit=limit, offset=offset
+        db, mode=mode, search=search, report=report, limit=limit, offset=offset,
+        start_date=start_date, end_date=end_date, job_profile_id=job_profile_id,
     )
 
 @router.get("/sessions/live")
