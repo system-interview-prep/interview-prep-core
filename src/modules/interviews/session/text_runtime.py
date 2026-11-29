@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.modules.interviews.core.contracts.candidate_view import candidate_question_view
 from src.modules.interviews.jobs.evaluation_job import schedule_evaluation
 
 
@@ -25,7 +26,8 @@ def _turn_payload(row: dict[str, Any]) -> dict[str, Any]:
         "status": row["status"],
         "questionVersionId": str(row["question_version_id"]) if row["question_version_id"] else None,
         "rubricVersionId": str(row["rubric_version_id"]) if row["rubric_version_id"] else None,
-        "question": row["question_snapshot"] or {},
+        # Candidate-facing: never the rubric, expected points or solution.
+        "question": candidate_question_view(row["question_snapshot"]),
         "answerText": row["answer_text"],
         "startedAt": row["started_at"].isoformat() if row["started_at"] else None,
         "completedAt": row["completed_at"].isoformat() if row["completed_at"] else None,

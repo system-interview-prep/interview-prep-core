@@ -16,7 +16,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import get_settings
 from src.core.trace_logging import trace_event
+from src.modules.interviews.core.contracts.candidate_view import candidate_question_view
 from src.modules.interviews.core.session_policy.demo_mode import DEMO_TECHNICAL_QUESTIONS, is_demo_duration
 from src.modules.interviews.core.session_policy.blueprint import InterviewBlueprint
 from src.modules.interviews.core.dialogue.opening import warmup_question
@@ -1093,7 +1094,7 @@ async def select_and_freeze_questions(
     if plan is None:
         raise ValueError("Interview plan not found")
     if plan["status"] == "LOCKED":
-        turns = await read_frozen_turns(db=db, session_id=session_row["id"])
+        turns = await read_frozen_turns(db=db, session_id=session_row["id"], audience="internal")
         # Selection is fail-closed on both branches, so no new turn can carry an
         # unreviewed fallback prompt. This still counts them because sessions
         # frozen before that policy may hold such turns, and a report must not
@@ -2150,7 +2151,17 @@ async def select_and_freeze_questions(
     }
 
 
-async def read_frozen_turns(*, db: AsyncSession, session_id: str) -> list[dict[str, Any]]:
+async def read_frozen_turns(
+    *, db: AsyncSession, session_id: str, audience: Literal["candidate", "internal"] = "candidate"
+) -> list[dict[str, Any]]:
+    """The frozen queue of one session.
+
+    ``audience="candidate"`` (the default, used by every candidate endpoint and
+    the freeze result) projects each ``question_snapshot`` through
+    ``candidate_question_view`` so rubric, expected points and solutions never
+    leave the server. ``"internal"`` returns the stored snapshot for the
+    planner, the grader and the admin read models.
+    """
     result = await db.execute(
         text(
             """
@@ -2170,7 +2181,11 @@ async def read_frozen_turns(*, db: AsyncSession, session_id: str) -> list[dict[s
             "status": row["status"],
             "questionVersionId": str(row["question_version_id"]) if row["question_version_id"] else None,
             "rubricVersionId": str(row["rubric_version_id"]) if row["rubric_version_id"] else None,
-            "question": row["question_snapshot"] or {},
+            "question": (
+                (row["question_snapshot"] or {})
+                if audience == "internal"
+                else candidate_question_view(row["question_snapshot"])
+            ),
         }
         for row in result.mappings().all()
     ]
