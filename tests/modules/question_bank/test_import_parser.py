@@ -139,6 +139,13 @@ def test_plain_list_cells_are_accepted_without_json() -> None:
     assert row.payload["source_refs"] == ["https://redis.io/docs, phần 2", "https://example.com"]
 
 
+def test_too_many_source_refs_are_reported() -> None:
+    row = parse_csv(_csv_with(
+        TEMPLATE_COLUMNS, source_refs="\n".join(f"https://example.com/{index}" for index in range(11)),
+    ))[0]
+    assert {(e["field"], e["code"]) for e in row.errors} == {("source_refs", "INVALID_SOURCE_REFS")}
+
+
 def test_blank_optional_cells_take_defaults() -> None:
     row = parse_csv(_csv_with(
         TEMPLATE_COLUMNS, version="", canonical_locale="", taxonomy_version="",

@@ -32,6 +32,12 @@ from src.modules.question_bank.schemas import (
     ReviewRequest,
     UpdateQuestionDraftRequest,
 )
+from src.modules.question_bank.trust import (
+    SYSTEM_ACTOR_PREFIX,
+    VERIFICATION_REVIEW_TYPE,
+    clean_checklist,
+    unconfirmed_items,
+)
 
 # Career codes are taxonomy specializations, which the taxonomy seed stores as
 # kind `competency`; no `job_role` concepts exist. TARGET_ROLE must accept both
@@ -85,7 +91,7 @@ class QuestionBankService:
             thinking_seconds=payload.thinking_seconds, soft_answer_seconds=payload.soft_answer_seconds,
             hard_answer_seconds=payload.hard_answer_seconds, context_policy=payload.context_policy,
             personalization_policy=payload.personalization_policy, canonical_snapshot={}, created_by=author_id,
-            change_summary=payload.change_summary,
+            change_summary=payload.change_summary, source_refs=payload.source_refs,
         )
         self.db.add_all([question, version])
         self.db.add_all(QuestionVersionTaxonomyConcept(
@@ -126,7 +132,7 @@ class QuestionBankService:
             soft_answer_seconds=source.soft_answer_seconds, hard_answer_seconds=source.hard_answer_seconds,
             context_policy=source.context_policy, personalization_policy=source.personalization_policy,
             canonical_snapshot=source.canonical_snapshot or {}, created_by=author_id,
-            change_summary=f"Revision of {source.version}",
+            change_summary=f"Revision of {source.version}", source_refs=list(source.source_refs or []),
         )
         self.db.add(version)
         await self.db.flush()
@@ -289,9 +295,12 @@ class QuestionBankService:
             raise HTTPException(403, "Author cannot review their own version.")
         if version.status not in {"IN_REVIEW", "PILOT_READY"}:
             raise HTTPException(409, "Only versions in review accept reviews.")
+        if payload.decision == "APPROVE":
+            self._require_checklist(payload.checklist)
         review = QuestionReview(question_version_id=version.id, reviewer_id=reviewer_id,
             review_type=payload.review_type, decision=payload.decision, scores=payload.scores,
-            checklist=payload.checklist, findings=payload.findings, comment=payload.comment)
+            checklist=clean_checklist(payload.checklist), findings=payload.findings,
+            comment=payload.comment)
         version.status = {"REQUEST_CHANGES": "NEEDS_REVISION", "REJECT": "REJECTED", "QUARANTINE": "QUARANTINED_LICENSE"}.get(payload.decision, version.status)
         self.db.add(review)
         await self.db.flush()
@@ -321,6 +330,44 @@ class QuestionBankService:
         self.db.add(QuestionApproval(question_version_id=version.id, approver_id=approver_id, approval_policy_version=policy_version))
         await self.db.flush()
         return version
+
+    @staticmethod
+    def _require_checklist(checklist: dict | None) -> None:
+        missing = unconfirmed_items(checklist)
+        if missing:
+            raise HTTPException(422, f"Review checklist not confirmed: {', '.join(missing)}.")
+
+    async def verify(
+        self, version_id: UUID, reviewer_id: str, comment: str | None = None, checklist: dict | None = None
+    ) -> QuestionReview:
+        """A person confirms an already-approved version nobody reviewed (``trust.py``, tier 1 -> 2).
+
+        The seeded bank is approved by a system actor, and ``record_review``
+        only takes versions still in review, so this is the one way a person
+        can vouch for such a question without starting a new revision.
+        """
+        version = await self._version_or_404(version_id)
+        if version.created_by == reviewer_id:
+            raise HTTPException(403, "Author cannot verify their own version.")
+        if version.status not in {"APPROVED", "CALIBRATED"}:
+            raise HTTPException(409, "Only approved versions can be verified.")
+        self._require_checklist(checklist)
+        question = await self.db.get(InterviewQuestion, version.question_id)
+        if question is None or question.retired_at is not None:
+            raise HTTPException(409, "A retired question cannot be verified.")
+        if question.current_approved_version_id != version.id:
+            raise HTTPException(409, "Only the current approved version can be verified.")
+        reviewed = await self.db.scalar(select(func.count()).select_from(QuestionReview).where(
+            QuestionReview.question_version_id == version.id, QuestionReview.decision == "APPROVE",
+            func.left(QuestionReview.reviewer_id, len(SYSTEM_ACTOR_PREFIX)) != SYSTEM_ACTOR_PREFIX))
+        if reviewed:
+            raise HTTPException(409, "This version was already reviewed by a person.")
+        review = QuestionReview(question_version_id=version.id, reviewer_id=reviewer_id,
+            review_type=VERIFICATION_REVIEW_TYPE, decision="APPROVE", comment=comment,
+            checklist=clean_checklist(checklist))
+        self.db.add(review)
+        await self.db.flush()
+        return review
 
     async def _version_or_404(self, version_id: UUID) -> InterviewQuestionVersion:
         version = await self.db.get(InterviewQuestionVersion, version_id)

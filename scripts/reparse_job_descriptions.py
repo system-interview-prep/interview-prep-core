@@ -68,7 +68,8 @@ async def run(args: argparse.Namespace) -> int:
 
     async with SessionFactory() as session:
         taxonomy = await load_active_skill_taxonomy(session)
-        filters = "AND id = ANY(CAST(:ids AS uuid[]))" if args.job_id else ""
+        # job_descriptions.id is a varchar column: comparing it with uuid[] is a type error.
+        filters = "AND id = ANY(CAST(:ids AS varchar[]))" if args.job_id else ""
         rows = (
             await session.execute(
                 text(

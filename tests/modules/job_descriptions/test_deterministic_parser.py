@@ -711,3 +711,35 @@ def test_bare_c_alias_does_not_match_csharp_cpp_or_prose() -> None:
     assert {"skill-csharp", "skill-cpp"} <= concepts
     assert "skill-c" not in concepts
     assert "skill-go" not in concepts
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("Salary: $1000 - $2200", (1000, 2200)),
+        ("Salary range: $500-$1200", (500, 1200)),
+        ("Lương: 800 – 1.900 USD/tháng, thỏa thuận theo năng lực", (800, 1900)),
+        ("Salary: $1,000 - $2,000 / month", (1000, 2000)),
+        ("Salary: 1000 - 2000 USD", (1000, 2000)),
+    ],
+)
+def test_usd_salary_range_keeps_every_digit(line: str, expected: tuple[int, int]) -> None:
+    """Four-digit amounts were cut to three ("$2200" read as 220), so min exceeded max and the JD failed."""
+    source = build_source_document(
+        DocumentArtifacts(
+            markdown="fallback",
+            content_list=[
+                {"type": "text", "text": "Job Title: Backend Engineer", "page_idx": 0},
+                {"type": "text", "text": "Requirements", "page_idx": 0},
+                {"type": "text", "text": "- 2 years of experience with Java", "page_idx": 0},
+                {"type": "text", "text": "Benefits", "page_idx": 0},
+                {"type": "text", "text": f"- {line}", "page_idx": 0},
+            ],
+        ),
+        document_id="jd-salary",
+        document_sha256="b" * 64,
+    )
+
+    parsed = DeterministicJobDescriptionParser().parse(source, extraction_version="mineru-test")
+
+    assert (parsed.salary_min, parsed.salary_max, parsed.salary_currency) == (*expected, "USD")

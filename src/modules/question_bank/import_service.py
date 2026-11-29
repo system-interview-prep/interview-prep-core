@@ -30,7 +30,11 @@ from src.modules.question_bank.models import (
     QuestionVersionTaxonomyConcept,
     Rubric,
 )
-from src.modules.question_bank.schemas import DEFAULT_TAXONOMY_VERSION, AttachRubricRequest
+from src.modules.question_bank.schemas import (
+    DEFAULT_TAXONOMY_VERSION,
+    AttachRubricRequest,
+    clean_source_refs,
+)
 from src.modules.question_bank.service import QuestionBankService
 
 MAX_IMPORT_FILE_SIZE = 5 * 1024 * 1024
@@ -199,6 +203,7 @@ class QuestionImportService:
                 context_policy={},
                 personalization_policy={},
                 canonical_snapshot={},
+                source_refs=clean_source_refs(payload.get("source_refs") or []),
                 created_by=actor_id,
                 change_summary=payload.get("change_summary", ""),
             )
