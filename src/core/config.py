@@ -64,6 +64,8 @@ class Settings(BaseSettings):
     interview_ai_requests_per_minute: int = Field(default=20, ge=1, le=600)
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["http://localhost:3000"])
 
+    # Only a development/test default. Any other APP_ENV refuses to start with
+    # it, or with a short secret (validate_production).
     jwt_secret: str = "development-only-secret-change-me"
     jwt_algorithm: str = "HS256"
     jwt_expires_minutes: int = 10080
@@ -262,9 +264,29 @@ class Settings(BaseSettings):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
 
+    @property
+    def is_development_like(self) -> bool:
+        """development / test / local: the only environments that may run on defaults."""
+        return self.app_env.casefold() in {"development", "dev", "test", "testing", "local"}
+
+    @property
+    def api_docs_enabled(self) -> bool:
+        """/docs, /redoc and /openapi.json are served outside production only."""
+        return self.app_env.casefold() != "production"
+
     def validate_production(self) -> None:
-        if self.app_env.casefold() == "production" and len(self.jwt_secret) < 32:
-            raise RuntimeError("JWT_SECRET must contain at least 32 characters in production")
+        """Refuse to start on a weak or default signing key outside development.
+
+        The same secret signs the API JWTs and the voice-runtime credentials;
+        a staging box left on the shipped default was as open as production.
+        """
+        if self.is_development_like:
+            return
+        default_secret = type(self).model_fields["jwt_secret"].default
+        if len(self.jwt_secret) < 32 or self.jwt_secret == default_secret:
+            raise RuntimeError(
+                f"JWT_SECRET must be set to at least 32 random characters when APP_ENV={self.app_env!r}"
+            )
 
 
 @lru_cache

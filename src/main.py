@@ -184,7 +184,9 @@ def _message(detail: object) -> str:
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    app = FastAPI(title="Interview Prep API", version="0.1.0", lifespan=lifespan)
+    # The OpenAPI schema lists every admin route and parameter; it is not served in production.
+    docs = {} if settings.api_docs_enabled else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    app = FastAPI(title="Interview Prep API", version="0.1.0", lifespan=lifespan, **docs)
     @app.exception_handler(HTTPException)
     async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
         return JSONResponse(

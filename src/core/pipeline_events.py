@@ -590,6 +590,19 @@ def record_cv_event(event: str, fields: dict[str, Any]) -> None:
         logger.debug("cv event dropped", exc_info=True)
 
 
+
+_ERROR_MESSAGE_CHARS = 200
+
+
+def _masked_error(message: str | None) -> str | None:
+    """One short line of an exception, with emails, phones and known names masked."""
+    value = " ".join(str(message or "").split())[:_ERROR_MESSAGE_CHARS]
+    if not value:
+        return None
+    from src.infrastructure.langfuse.privacy import mask
+
+    return str(mask(data=value))
+
 def record_ai_call(
     *,
     purpose: str,
@@ -625,7 +638,9 @@ def record_ai_call(
             "input_chars": input_chars,
             "output_chars": output_chars,
             "error_type": (error_type or "")[:120] or None,
-            "error_message": (error_message or "")[:500] or None,
+            # Provider and parser errors can quote the prompt (CV text, an
+            # email): masked like every Langfuse payload, and short.
+            "error_message": _masked_error(error_message),
             "input_preview": (input_text or "")[:2000] if capture and input_text else None,
             "output_preview": (output_text or "")[:2000] if capture and output_text else None,
             "created_at": datetime.now(UTC),
