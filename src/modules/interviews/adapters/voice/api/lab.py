@@ -30,6 +30,7 @@ from src.modules.interviews.session import preview_authority
 from src.modules.interviews.session.candidate_presence import candidate_left, candidate_returned
 from src.modules.interviews.realtime.events import VOICE_EVENTS, sanitize_fields
 from src.modules.interviews.vision.repository import save_vision_assessment, validate_summary
+from src.core.http_errors import safe_detail
 from src.modules.interviews.api.rate_limit import interview_rate_limiter
 from src.modules.interviews.session.chat_runtime import build_session_state_from_db
 from src.modules.interviews.session.voice_facade import (
@@ -706,7 +707,7 @@ async def send_livekit_runtime_message(
             )
         except ValueError as exc:
             await db.rollback()
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=safe_detail(exc)) from exc
         except ChatRuntimeError as exc:
             await db.rollback()
             raise HTTPException(status_code=409, detail=str(exc)) from exc
