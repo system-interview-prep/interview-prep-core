@@ -190,7 +190,9 @@ async def load_health(db: AsyncSession, *, days: int = 7) -> dict[str, Any]:
         """
         SELECT flag, COUNT(*) AS count, COUNT(DISTINCT session_id) AS sessions
         FROM interview_pipeline_events,
-             jsonb_array_elements_text(COALESCE(payload->'flags', '[]'::jsonb)) AS flag
+             jsonb_array_elements_text(
+                 CASE WHEN jsonb_typeof(payload->'flags') = 'array' THEN payload->'flags' ELSE '[]'::jsonb END
+             ) AS flag
         WHERE event = 'turn_spoken' AND created_at >= :since
         GROUP BY flag ORDER BY count DESC
         """,
