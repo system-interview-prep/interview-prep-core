@@ -7,13 +7,16 @@ def test_staging_also_refuses_a_short_or_default_jwt_secret() -> None:
     with pytest.raises(RuntimeError):
         Settings(app_env="staging", jwt_secret="short", _env_file=None).validate_production()
     # The shipped default is 33 characters long: length alone must not pass it.
+    # (Passed explicitly: the test process may carry a JWT_SECRET env var.)
+    default_secret = Settings.model_fields["jwt_secret"].default
     with pytest.raises(RuntimeError):
-        Settings(app_env="production", _env_file=None).validate_production()
+        Settings(app_env="production", jwt_secret=default_secret, _env_file=None).validate_production()
 
 
 def test_development_and_test_may_run_on_the_default_secret() -> None:
+    default_secret = Settings.model_fields["jwt_secret"].default
     for env in ("development", "test", "local"):
-        Settings(app_env=env, _env_file=None).validate_production()
+        Settings(app_env=env, jwt_secret=default_secret, _env_file=None).validate_production()
 
 
 def test_api_docs_are_off_in_production_only() -> None:
