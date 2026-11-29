@@ -20,6 +20,7 @@ from src.modules.question_bank.schemas import (
     DIFFICULTY_BANDS,
     QUESTION_TYPES,
     RubricCriterionInput,
+    clean_source_refs,
 )
 
 IMPORT_COLUMNS = (
@@ -439,6 +440,11 @@ def validate_row_payload(payload: dict) -> list[dict]:
         error("hard_answer_seconds", "HARD_BELOW_SOFT")
     for code in _expected_point_errors(payload.get("expected_points", [])):
         error("expected_points", code)
+    if isinstance(payload.get("source_refs", []), list):
+        try:
+            clean_source_refs(payload.get("source_refs", []))
+        except ValueError:
+            error("source_refs", "INVALID_SOURCE_REFS")
     if isinstance(payload.get("rubric_criteria", []), list) and payload.get("rubric_criteria"):
         if str(payload.get("rubric_key") or "").strip():
             error("rubric_criteria", "RUBRIC_KEY_AND_CRITERIA")

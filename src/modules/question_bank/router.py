@@ -470,7 +470,7 @@ async def get_question(
             "SELECT q.id AS question_id, q.stable_key, qv.id AS question_version_id, qv.version, "
             "qv.status, qv.canonical_text, qv.canonical_locale, qv.question_type, "
             "qv.difficulty_band, qv.soft_answer_seconds, qv.created_at, qv.objective, qv.created_by, "
-            "qv.thinking_seconds, qv.hard_answer_seconds, q.current_approved_version_id, "
+            "qv.thinking_seconds, qv.hard_answer_seconds, qv.source_refs, q.current_approved_version_id, "
             f"{trust_tier_sql('qv')} AS trust_tier, {_ASKED_COUNT_SQL} AS asked_count, "
             f"{_LOCALIZED_TEXT_SQL} AS localized_text "
             "FROM interview_questions q JOIN LATERAL (SELECT * FROM interview_question_versions v "
@@ -494,6 +494,7 @@ async def get_question(
     summary["currentVersion"]["createdBy"] = item["created_by"]
     summary["currentVersion"]["thinkingSeconds"] = item["thinking_seconds"]
     summary["currentVersion"]["hardAnswerSeconds"] = item["hard_answer_seconds"]
+    summary["currentVersion"]["sourceRefs"] = list(item["source_refs"] or [])
     approved_id = item["current_approved_version_id"]
     summary["approvedVersionId"] = str(approved_id) if approved_id else None
     summary["rubric"] = await _version_rubric(db, item["question_version_id"])

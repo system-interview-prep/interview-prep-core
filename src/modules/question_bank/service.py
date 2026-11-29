@@ -91,7 +91,7 @@ class QuestionBankService:
             thinking_seconds=payload.thinking_seconds, soft_answer_seconds=payload.soft_answer_seconds,
             hard_answer_seconds=payload.hard_answer_seconds, context_policy=payload.context_policy,
             personalization_policy=payload.personalization_policy, canonical_snapshot={}, created_by=author_id,
-            change_summary=payload.change_summary,
+            change_summary=payload.change_summary, source_refs=payload.source_refs,
         )
         self.db.add_all([question, version])
         self.db.add_all(QuestionVersionTaxonomyConcept(
@@ -132,7 +132,7 @@ class QuestionBankService:
             soft_answer_seconds=source.soft_answer_seconds, hard_answer_seconds=source.hard_answer_seconds,
             context_policy=source.context_policy, personalization_policy=source.personalization_policy,
             canonical_snapshot=source.canonical_snapshot or {}, created_by=author_id,
-            change_summary=f"Revision of {source.version}",
+            change_summary=f"Revision of {source.version}", source_refs=list(source.source_refs or []),
         )
         self.db.add(version)
         await self.db.flush()

@@ -21,6 +21,22 @@ def normalize_vocabulary(value: str, allowed: tuple[str, ...], field_name: str) 
     return normalized
 
 
+MAX_SOURCE_REFS = 10
+MAX_SOURCE_REF_LENGTH = 2000
+
+
+def clean_source_refs(value: object) -> list[str]:
+    """Source references as stored: trimmed, without blanks or repeats."""
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ValueError("sourceRefs must be a list of strings.")
+    refs = list(dict.fromkeys(item.strip() for item in value if item.strip()))
+    if len(refs) > MAX_SOURCE_REFS or any(len(item) > MAX_SOURCE_REF_LENGTH for item in refs):
+        raise ValueError(
+            f"sourceRefs allows {MAX_SOURCE_REFS} references of {MAX_SOURCE_REF_LENGTH} characters."
+        )
+    return refs
+
+
 class TaxonomyMappingInput(BaseModel):
     concept_id: str = Field(alias="conceptId", min_length=1, max_length=256)
     purpose: str = Field(
@@ -45,7 +61,13 @@ class CreateQuestionDraftRequest(BaseModel):
     context_policy: dict = Field(alias="contextPolicy", default_factory=dict)
     personalization_policy: dict = Field(alias="personalizationPolicy", default_factory=dict)
     change_summary: str = Field(alias="changeSummary", default="")
+    source_refs: list[str] = Field(alias="sourceRefs", default_factory=list)
     taxonomy_mappings: list[TaxonomyMappingInput] = Field(alias="taxonomyMappings", min_length=1)
+
+    @field_validator("source_refs")
+    @classmethod
+    def normalize_source_refs(cls, value: list[str]) -> list[str]:
+        return clean_source_refs(value)
 
     @field_validator("stable_key")
     @classmethod
@@ -79,9 +101,15 @@ class UpdateQuestionDraftRequest(BaseModel):
     soft_answer_seconds: int | None = Field(alias="softAnswerSeconds", default=None, ge=1, le=7200)
     hard_answer_seconds: int | None = Field(alias="hardAnswerSeconds", default=None, ge=1, le=7200)
     change_summary: str | None = Field(alias="changeSummary", default=None)
+    source_refs: list[str] | None = Field(alias="sourceRefs", default=None)
     taxonomy_mappings: list[TaxonomyMappingInput] | None = Field(
         alias="taxonomyMappings", default=None, min_length=1
     )
+
+    @field_validator("source_refs")
+    @classmethod
+    def normalize_source_refs(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else clean_source_refs(value)
 
     @field_validator("question_type")
     @classmethod
