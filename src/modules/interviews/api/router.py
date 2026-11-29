@@ -1323,13 +1323,17 @@ async def complete_chat(
 
 
 # INTERVIA is a practice tool: a hire/reject label must never reach the
-# candidate (contract §1.2.1, SF-04). The decision stays stored for internal
-# analysis but is stripped at the candidate-facing boundary.
-_HIRING_VERDICT_KEYS = frozenset({"decision_recommendation", "decisionRecommendation", "recommendation"})
+# candidate (contract §1.2.1, SF-04), and neither must the recruiter's
+# summary ("rủi ro nếu tuyển", grading.py). Both stay stored for internal
+# analysis and the admin report but are stripped at the candidate boundary.
+# red_flags / next_round_topics remain: the candidate page shows them as coaching.
+_RECRUITER_ONLY_KEYS = frozenset(
+    {"decision_recommendation", "decisionRecommendation", "recommendation", "recruiter_summary", "recruiterSummary"}
+)
 
 
 def _candidate_evaluation_view(eval_data: dict) -> dict:
-    return {key: value for key, value in eval_data.items() if key not in _HIRING_VERDICT_KEYS}
+    return {key: value for key, value in eval_data.items() if key not in _RECRUITER_ONLY_KEYS}
 
 
 @router.get("/sessions/{session_id}/evaluation/status")

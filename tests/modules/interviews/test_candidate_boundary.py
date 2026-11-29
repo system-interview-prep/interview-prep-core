@@ -19,12 +19,18 @@ def test_candidate_evaluation_view_drops_every_hiring_verdict_field() -> None:
         "decision_recommendation": "REJECT",
         "decisionRecommendation": "REJECT",
         "recommendation": "REJECT",
+        "recruiter_summary": "Rủi ro nếu tuyển: thiếu kinh nghiệm vận hành.",
+        "recruiterSummary": "Rủi ro nếu tuyển: thiếu kinh nghiệm vận hành.",
+        "red_flags": ["Chưa nêu số liệu."],
         "candidate_feedback": "Nêu rõ kết quả đo được.",
     }
 
     view = interview_router._candidate_evaluation_view(stored)
 
-    assert not {"decision_recommendation", "decisionRecommendation", "recommendation"} & view.keys()
+    assert not {
+        "decision_recommendation", "decisionRecommendation", "recommendation", "recruiter_summary", "recruiterSummary"
+    } & view.keys()
+    assert view["red_flags"] == ["Chưa nêu số liệu."]  # coaching stays
     assert view["overallScore"] == 6.8
     assert view["candidate_feedback"] == "Nêu rõ kết quả đo được."
     assert "REJECT" in stored.values()  # the stored record itself is untouched
