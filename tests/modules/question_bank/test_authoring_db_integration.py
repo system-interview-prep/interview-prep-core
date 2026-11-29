@@ -23,6 +23,7 @@ from src.modules.question_bank.schemas import (
     ReviewRequest,
 )
 from src.modules.question_bank.service import QuestionBankService
+from src.modules.question_bank.trust import REVIEW_CHECKLIST
 
 pytestmark = pytest.mark.skipif(
     os.getenv("RUN_DB_INTEGRATION_TESTS") != "1",
@@ -36,6 +37,9 @@ async def _fresh_pool():
     await engine.dispose()
     yield
     await engine.dispose()
+
+
+CONFIRMED = dict.fromkeys(REVIEW_CHECKLIST, True)
 
 
 def _criterion(key: str, weight: str) -> dict:
@@ -104,7 +108,9 @@ async def test_authored_question_reaches_selector_for_skill_and_career_targets()
                 }),
             )
             await service.submit(draft.id, author)
-            approve_review = ReviewRequest.model_validate({"reviewType": "CONTENT", "decision": "APPROVE"})
+            approve_review = ReviewRequest.model_validate(
+                {"reviewType": "CONTENT", "decision": "APPROVE", "checklist": CONFIRMED}
+            )
             await service.record_review(draft.id, reviewer, approve_review)
             approved = await service.approve(draft.id, approver, "qb-approval-v1")
             assert approved.status == "APPROVED"
@@ -132,7 +138,9 @@ async def test_authored_question_reaches_selector_for_skill_and_career_targets()
                 assert sum(Decimal(str(c["weight"])) for c in selected.rubric["criteria"]) == 1
 
             # The admin detail page drives the lifecycle buttons from this read model.
-            detail = await get_question(question_id=approved.question_id, _={}, db=db)
+            actor = {"sub": author, "roles": []}
+            detail = await get_question(question_id=approved.question_id, actor=actor, db=db)
+            assert detail["currentVersion"]["sourceRefs"] == []
             assert detail["currentVersion"]["status"] == "APPROVED"
             assert detail["currentVersion"]["objective"]
             assert detail["currentVersion"]["createdBy"] == author
@@ -241,7 +249,8 @@ async def test_import_commit_writes_selector_mappings_and_rejects_duplicates() -
                     "taxonomy_version": "", "target_role_ids": json.dumps([by_kind["competency"]]),
                     "primary_competency_id": by_kind["competency"], "supporting_competency_ids": "[]",
                     "skill_ids": json.dumps([by_kind["skill"]]), "expected_points": "[]",
-                    "source_refs": "[]", "rubric_key": rubric_key, "change_summary": "",
+                    "source_refs": json.dumps([" https://redis.io/docs/ ", "ISTQB CTFL 4.0, 4.2.2", "https://redis.io/docs/"]),
+                    "rubric_key": rubric_key, "change_summary": "",
                 }
 
             importer = QuestionImportService(db)
@@ -267,6 +276,11 @@ async def test_import_commit_writes_selector_mappings_and_rejects_duplicates() -
                 {"id": version_id},
             )
             assert linked == rubric_version.id
+            # The sheet's sources are kept on the version, trimmed and without repeats.
+            stored_refs = await db.scalar(
+                text("SELECT source_refs FROM interview_question_versions WHERE id = :id"), {"id": version_id}
+            )
+            assert stored_refs == ["https://redis.io/docs/", "ISTQB CTFL 4.0, 4.2.2"]
 
             # Same key again (already in bank) and twice in one file -> 409, not a 500.
             dup = await importer.create_csv_import(_Upload(_csv([row(key), row(key + ".b"), row(key + ".b")])), author)
@@ -305,7 +319,9 @@ async def test_revision_replaces_the_approved_version_only_once_approved() -> No
 
             author, reviewer = str(uuid4()), str(uuid4())
             service = QuestionBankService(db)
-            review = ReviewRequest.model_validate({"reviewType": "CONTENT", "decision": "APPROVE"})
+            review = ReviewRequest.model_validate(
+                {"reviewType": "CONTENT", "decision": "APPROVE", "checklist": CONFIRMED}
+            )
 
             async def approve(version_id):
                 await service.submit(version_id, author)
@@ -319,6 +335,7 @@ async def test_revision_replaces_the_approved_version_only_once_approved() -> No
                     "questionType": "technical", "difficultyBand": "intermediate",
                     "canonicalLocale": "vi-VN", "canonicalText": "Bản 1", "objective": "O",
                     "thinkingSeconds": 30, "softAnswerSeconds": 150, "hardAnswerSeconds": 180,
+                    "sourceRefs": ["https://www.rfc-editor.org/rfc/rfc9110"],
                     "taxonomyMappings": [
                         {"conceptId": by_kind["competency"], "purpose": "PRIMARY_COMPETENCY", "relevance": 1},
                         {"conceptId": by_kind["skill"], "purpose": "TARGET_SKILL", "relevance": 1},
@@ -337,11 +354,17 @@ async def test_revision_replaces_the_approved_version_only_once_approved() -> No
 
             v2 = await service.revise(v1.id, author)
             assert (v2.version, v2.status) == ("1.0.1", "DRAFT")
+            # A revision starts from the same sources, and its author can change them.
+            assert v2.source_refs == ["https://www.rfc-editor.org/rfc/rfc9110"]
             with pytest.raises(Exception, match="in progress"):
                 await service.revise(v1.id, author)
             await service.update_draft(
                 v2.id, author, UpdateQuestionDraftRequest.model_validate({"canonicalText": "Bản 2"})
             )
+            assert v2.source_refs == ["https://www.rfc-editor.org/rfc/rfc9110"]
+            cleared = UpdateQuestionDraftRequest.model_validate({"sourceRefs": []})
+            await service.update_draft(v2.id, author, cleared)
+            assert (v2.source_refs, v1.source_refs) == ([], ["https://www.rfc-editor.org/rfc/rfc9110"])
 
             target = {"conceptId": by_kind["skill"], "taxonomyVersion": "internal-2026.1", "rationale": {}}
             texts = {

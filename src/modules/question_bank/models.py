@@ -76,6 +76,8 @@ class InterviewQuestionVersion(QuestionBankBase):
     canonical_snapshot: Mapped[dict] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
+    # Where the question was written from: links, or a citation when there is no link.
+    source_refs: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
     created_by: Mapped[str] = mapped_column(String(36), nullable=False)
     created_at: Mapped[datetime] = _now()
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

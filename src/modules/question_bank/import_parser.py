@@ -14,11 +14,13 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.worksheet.datavalidation import DataValidation
 from pydantic import ValidationError
 
+from src.modules.question_bank.difficulty import difficulty_summary
 from src.modules.question_bank.schemas import (
     DEFAULT_TAXONOMY_VERSION,
     DIFFICULTY_BANDS,
     QUESTION_TYPES,
     RubricCriterionInput,
+    clean_source_refs,
 )
 
 IMPORT_COLUMNS = (
@@ -66,7 +68,10 @@ _COLUMN_GUIDE = {
     "canonical_text": ("Nội dung câu hỏi hỏi ứng viên.", "Bạn dùng Redis làm cache cho API như thế nào?"),
     "objective": ("Câu hỏi này kiểm tra điều gì.", "Hiểu cache-aside, TTL và vô hiệu hóa cache"),
     "question_type": (f"Loại câu hỏi. Chọn trong danh sách: {', '.join(QUESTION_TYPES)}.", "technical"),
-    "difficulty_band": (f"Độ khó. Chọn trong danh sách: {', '.join(DIFFICULTY_BANDS)}.", "intermediate"),
+    "difficulty_band": (
+        f"Độ khó. Chọn trong danh sách: {', '.join(DIFFICULTY_BANDS)}.\n{difficulty_summary('vi-VN')}",
+        "intermediate",
+    ),
     "thinking_seconds": (f"Số giây suy nghĩ. Để trống sẽ là {DEFAULT_SECONDS['thinking_seconds']}.", "30"),
     "soft_answer_seconds": (f"Thời gian trả lời gợi ý (giây). Để trống sẽ là {DEFAULT_SECONDS['soft_answer_seconds']}.", "150"),
     "hard_answer_seconds": (f"Thời gian trả lời tối đa (giây), không nhỏ hơn thời gian gợi ý. Để trống sẽ là {DEFAULT_SECONDS['hard_answer_seconds']}.", "240"),
@@ -435,6 +440,11 @@ def validate_row_payload(payload: dict) -> list[dict]:
         error("hard_answer_seconds", "HARD_BELOW_SOFT")
     for code in _expected_point_errors(payload.get("expected_points", [])):
         error("expected_points", code)
+    if isinstance(payload.get("source_refs", []), list):
+        try:
+            clean_source_refs(payload.get("source_refs", []))
+        except ValueError:
+            error("source_refs", "INVALID_SOURCE_REFS")
     if isinstance(payload.get("rubric_criteria", []), list) and payload.get("rubric_criteria"):
         if str(payload.get("rubric_key") or "").strip():
             error("rubric_criteria", "RUBRIC_KEY_AND_CRITERIA")
