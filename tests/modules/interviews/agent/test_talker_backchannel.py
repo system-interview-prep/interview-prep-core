@@ -197,7 +197,10 @@ async def test_a_provider_failure_never_raises() -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_model_means_no_call() -> None:
+async def test_no_model_means_no_call(monkeypatch) -> None:
+    # `model=""` falls back to the settings: empty the setting too, so a developer's
+    # .env with INTERVIEW_TALKER_MODEL set does not turn this into a model call.
+    monkeypatch.setattr(talker.get_settings(), "interview_talker_model", "")
     called = False
 
     async def generate(**_kw):
