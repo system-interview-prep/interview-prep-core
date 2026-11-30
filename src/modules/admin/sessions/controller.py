@@ -346,10 +346,17 @@ async def get_admin_question_quality(
     include_demo: bool = Query(True, alias="includeDemo"),
     exclude_email: str | None = Query(None, alias="excludeEmail", max_length=120),
     since: datetime | None = Query(None),
-    _: dict = Depends(require_admin),
+    actor: dict = Depends(require_roles(QUESTION_AUTHOR)),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """Question quality per stage and source across stored sessions."""
+    """Question quality per stage and source across stored sessions.
+
+    The report is aggregate (rates per stage and source, no session or candidate
+    identity), so the interview expert reads it too; the candidate e-mail filter
+    is an admin-only operational control.
+    """
+    if "ADMIN" not in {str(r).upper() for r in actor.get("roles", [])}:
+        exclude_email = None
     report = await interview_question_quality_report(
         db, since=since, include_demo=include_demo, exclude_email_pattern=exclude_email
     )
