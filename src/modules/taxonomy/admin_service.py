@@ -40,11 +40,8 @@ class TaxonomyAdminService:
     async def versions(self) -> list[dict]:
         result = await self.db.execute(
             text(
-                "SELECT v.version, v.priority, v.is_active, v.published_at, "
-                "s.signed_by, s.note AS signoff_note, s.created_at AS signed_at "
-                "FROM taxonomy_versions v LEFT JOIN LATERAL (SELECT signed_by, note, created_at "
-                "FROM taxonomy_version_signoffs x WHERE x.taxonomy_version = v.version AND x.revoked_at IS NULL "
-                "ORDER BY created_at DESC LIMIT 1) s ON true ORDER BY v.priority DESC, v.version DESC"
+                "SELECT version, priority, is_active, published_at FROM taxonomy_versions "
+                "ORDER BY priority DESC, version DESC"
             )
         )
         return [
@@ -53,40 +50,9 @@ class TaxonomyAdminService:
                 "priority": row["priority"],
                 "isActive": row["is_active"],
                 "publishedAt": row["published_at"],
-                # Expert semantic sign-off (None until an expert confirmed the version).
-                "signOff": None
-                if row["signed_by"] is None
-                else {"by": row["signed_by"], "note": row["signoff_note"], "at": row["signed_at"]},
             }
             for row in result.mappings().all()
         ]
-
-    async def sign_off(self, version: str, expert_id: str, note: str | None) -> dict:
-        """An expert confirms the meaning of a version; an admin may then activate it."""
-        exists = await self.db.scalar(text("SELECT 1 FROM taxonomy_versions WHERE version=:version"), {"version": version})
-        if not exists:
-            raise HTTPException(404, "Taxonomy version not found.")
-        await self.db.execute(
-            text("INSERT INTO taxonomy_version_signoffs(taxonomy_version, signed_by, note) VALUES(:version, :by, :note)"),
-            {"version": version, "by": expert_id, "note": note},
-        )
-        await self.db.commit()
-        return {"version": version, "signedBy": expert_id, "note": note}
-
-    async def _revoke_sign_off(self, version: str) -> None:
-        """A content change after a sign-off invalidates it; the expert confirms again."""
-        await self.db.execute(
-            text("UPDATE taxonomy_version_signoffs SET revoked_at = now() WHERE taxonomy_version=:version AND revoked_at IS NULL"),
-            {"version": version},
-        )
-
-    async def _require_sign_off(self, version: str) -> None:
-        signed = await self.db.scalar(
-            text("SELECT 1 FROM taxonomy_version_signoffs WHERE taxonomy_version=:version AND revoked_at IS NULL LIMIT 1"),
-            {"version": version},
-        )
-        if not signed:
-            raise HTTPException(409, "Taxonomy version needs an interview expert sign-off before activation.")
 
     async def clone_version(self, source: str, target: str) -> int:
         exists = await self.db.scalar(text("SELECT 1 FROM taxonomy_versions WHERE version=:version"), {"version": source})
@@ -165,7 +131,6 @@ class TaxonomyAdminService:
     async def upsert_version(self,p:TaxonomyVersionUpsert):
         if p.activate:
             await self._ensure_activatable(p.version)
-            await self._require_sign_off(p.version)
             await self.db.execute(text("UPDATE taxonomy_versions SET is_active=false WHERE is_active"))
         await self.db.execute(text("INSERT INTO taxonomy_versions(version,priority,is_active) VALUES(:version,:priority,:activate) ON CONFLICT(version) DO UPDATE SET priority=EXCLUDED.priority,is_active=EXCLUDED.is_active,published_at=now()"),p.model_dump())
         await self.db.commit()
@@ -187,7 +152,6 @@ class TaxonomyAdminService:
         return {"version": version, "deleted": True}
     async def activate(self,v:str):
         await self._ensure_activatable(v)
-        await self._require_sign_off(v)
         await self.db.execute(text("UPDATE taxonomy_versions SET is_active=false WHERE is_active"))
         r=await self.db.execute(text("UPDATE taxonomy_versions SET is_active=true,published_at=now() WHERE version=:v"),{"v":v})
         if not r.rowcount:
