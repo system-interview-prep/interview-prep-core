@@ -54,6 +54,29 @@ def require_roles(*allowed_roles: str):
     return guard
 
 
+def require_expert():
+    """Permit only the interview expert (QUESTION_AUTHOR) and refuse an ADMIN account.
+
+    Content mutations of the question bank, rubrics and blueprints belong to the
+    expert; the admin emergency override of ``require_roles`` must not reach them.
+    An account holding both roles is refused too: a person who needs both duties
+    uses a separate expert account for content work.
+    """
+
+    async def guard(user: Annotated[dict[str, str], Depends(current_user)]) -> dict[str, str]:
+        roles = {str(role).upper() for role in user.get("roles", [])}
+        if "ADMIN" in roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin accounts cannot change interview content; use an expert account.",
+            )
+        if "QUESTION_AUTHOR" not in roles:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient actor role.")
+        return user
+
+    return guard
+
+
 async def current_user(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
     db: AsyncSession = Depends(get_db),

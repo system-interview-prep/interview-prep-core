@@ -36,8 +36,13 @@ from src.modules.question_bank.schemas import (
     clean_source_refs,
 )
 from src.modules.question_bank.service import QuestionBankService
+from src.modules.question_bank.trust import PROVENANCE_EXPERT_IMPORT
 
 MAX_IMPORT_FILE_SIZE = 5 * 1024 * 1024
+IMPORT_APPROVAL_POLICY = "qb-expert-import-v1"
+# Row warning when a committed row stays DRAFT because it misses what a live
+# question needs (a rubric, anchors 0-3, verified sources for critical points).
+NOT_PUBLISHED = "not_published"
 
 
 class QuestionImportService:
@@ -162,6 +167,13 @@ class QuestionImportService:
         return stream.getvalue().encode("utf-8")
 
     async def commit(self, import_id: UUID, actor_id: str, idempotency_key: str) -> list[QuestionImportRow]:
+        """Create the questions of a valid import; rows that pass the publishable contract go live.
+
+        Plan phase 2: the expert's committed rows enter the active bank
+        (``EXPERT_IMPORT``) without an admin step. A row that is valid as data
+        but not publishable yet (no rubric) is created as a DRAFT and carries a
+        ``not_published`` warning so the expert can finish it on the question page.
+        """
         # Lock the import so two concurrent commits cannot both create drafts.
         import_run = await self.db.scalar(
             select(QuestionImport).where(QuestionImport.id == import_id).with_for_update()
@@ -204,6 +216,7 @@ class QuestionImportService:
                 personalization_policy={},
                 canonical_snapshot={},
                 source_refs=clean_source_refs(payload.get("source_refs") or []),
+                provenance=PROVENANCE_EXPERT_IMPORT,
                 created_by=actor_id,
                 change_summary=payload.get("change_summary", ""),
             )
@@ -234,10 +247,16 @@ class QuestionImportService:
                 for order, point in enumerate(payload.get("expected_points") or [])
             )
             criteria = rubric_criteria(payload)
+            service = QuestionBankService(self.db)
             if criteria:
-                await QuestionBankService(self.db).attach_rubric(
-                    version.id, actor_id, AttachRubricRequest(criteria=criteria)
-                )
+                await service.attach_rubric(version.id, actor_id, AttachRubricRequest(criteria=criteria))
+            try:
+                await service.activate_import(version, actor_id, IMPORT_APPROVAL_POLICY)
+            except HTTPException as exc:
+                row.validation_warnings = [
+                    *[w for w in (row.validation_warnings or []) if w.get("code") != NOT_PUBLISHED],
+                    {"field": "publish", "code": NOT_PUBLISHED, "detail": str(exc.detail)},
+                ]
             row.status, row.draft_question_id, row.draft_question_version_id = (
                 "COMMITTED",
                 question.id,
@@ -248,8 +267,21 @@ class QuestionImportService:
             datetime.now(UTC),
             idempotency_key,
         )
+        import_run.warning_rows = sum(bool(row.validation_warnings) for row in rows)
         await self.db.flush()
         return rows
+
+    async def version_statuses(self, rows: list[QuestionImportRow]) -> dict[str, str]:
+        """Status of the version each committed row created (``APPROVED`` = live, ``DRAFT`` = unfinished)."""
+        ids = [row.draft_question_version_id for row in rows if row.draft_question_version_id]
+        if not ids:
+            return {}
+        result = await self.db.execute(
+            select(InterviewQuestionVersion.id, InterviewQuestionVersion.status).where(
+                InterviewQuestionVersion.id.in_(ids)
+            )
+        )
+        return {str(version_id): status for version_id, status in result.all()}
 
     async def _reject_duplicate_keys(self, rows: list[QuestionImportRow]) -> None:
         """A duplicate stable key used to surface as an IntegrityError (500) mid-commit."""

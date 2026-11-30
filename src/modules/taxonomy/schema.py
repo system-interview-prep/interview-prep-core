@@ -52,3 +52,25 @@ async def create_taxonomy_schema(engine: AsyncEngine) -> None:
                 "ON taxonomy_relations(taxonomy_version, source_concept_id, relation_type)"
             )
         )
+        # An interview expert confirms the meaning of a version (concepts, aliases,
+        # relations) before an admin may activate it (expert-ownership plan, phase 7).
+        await connection.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS taxonomy_version_signoffs (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    taxonomy_version TEXT NOT NULL REFERENCES taxonomy_versions(version) ON DELETE CASCADE,
+                    signed_by VARCHAR(36) NOT NULL,
+                    note TEXT,
+                    revoked_at TIMESTAMPTZ,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+                """
+            )
+        )
+        await connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_taxonomy_version_signoffs_version "
+                "ON taxonomy_version_signoffs(taxonomy_version, created_at DESC)"
+            )
+        )

@@ -25,10 +25,10 @@ depends_on: str | Sequence[str] | None = None
 
 def upgrade() -> None:
     op.execute(
-        "ALTER TABLE interview_question_versions "
+        "ALTER TABLE IF EXISTS interview_question_versions "
         "ADD COLUMN IF NOT EXISTS source_refs JSONB NOT NULL DEFAULT '[]'::jsonb"
     )
 
 
 def downgrade() -> None:
-    op.execute("ALTER TABLE interview_question_versions DROP COLUMN IF EXISTS source_refs")
+    op.execute("ALTER TABLE IF EXISTS interview_question_versions DROP COLUMN IF EXISTS source_refs")

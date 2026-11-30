@@ -2,23 +2,33 @@
 
 ``APPROVED`` used to mean one thing, but the seeded bank is approved by
 ``system-approver`` -- nobody read those questions -- and it ranked equal to a
-question an admin reviewed. The tier separates the cases, and is derived from
+question a person checked. The tier separates the cases, and is derived from
 data the bank already keeps, so there is no column to keep in sync:
 
 ====  ==========  ==========================================================
 tier  name        condition
 ====  ==========  ==========================================================
 0     generated   not approved yet (an AI draft still in review)
-1     initial     approved, but no person recorded an APPROVE review
-2     reviewed    approved and a person recorded an APPROVE review
+1     initial     approved, but no person vouched for it (seed, legacy)
+2     reviewed    approved and a person vouched for it (see below)
 3     calibrated  reviewed, answered often enough, and no open finding
 ====  ==========  ==========================================================
 
-A person is any reviewer id that is not a ``system-`` actor (the seed author,
-the seed approver, the question generator). Tier 3 is not stored either: a new
-finding from real interviews (``question_bank_suggestions``) drops the question
-back to tier 2 until someone deals with it. The stored status ``CALIBRATED``
-is honoured as tier 3 for versions someone set by hand.
+A person vouches for a version in one of two ways, both recorded as they
+happened (no review row is ever fabricated):
+
+* a ``question_reviews`` row with decision APPROVE by a reviewer that is not a
+  ``system-`` actor (peer review, or a verification of the seeded bank);
+* a ``question_approvals`` row by a non-system approver whose
+  ``approval_kind`` is an expert attestation: the expert published or
+  imported the question (``EXPERT_PUBLISH``, ``EXPERT_IMPORT``), approved an
+  AI proposal (``AI_APPROVAL``) or a peer's submission (``PEER_APPROVAL``).
+
+Expert attestation is a *person checked it*, not *data confirmed it*: tier 3
+still needs the calibration sample. Tier 3 is not stored either: a new finding
+from real interviews (``question_bank_suggestions``) drops the question back to
+tier 2 until someone deals with it. The stored status ``CALIBRATED`` is
+honoured as tier 3 for versions someone set by hand.
 """
 
 from __future__ import annotations
@@ -39,10 +49,34 @@ GENERATED, INITIAL, REVIEWED, CALIBRATED = 0, 1, 2, 3
 TIER_NAMES = {GENERATED: "generated", INITIAL: "initial", REVIEWED: "reviewed", CALIBRATED: "calibrated"}
 TIER_BY_NAME = {name: tier for tier, name in TIER_NAMES.items()}
 
-# What a person confirms before vouching for a question (an APPROVE review or a
-# verification). The automatic gate only shows a generated question is not
-# broken; these are the judgements it cannot make. Stored on the review, so a
-# rejection keeps which of them failed.
+# Where a version came from (``interview_question_versions.provenance``).
+PROVENANCE_EXPERT_AUTHORED = "EXPERT_AUTHORED"
+PROVENANCE_EXPERT_IMPORT = "EXPERT_IMPORT"
+PROVENANCE_AI_GENERATED = "AI_GENERATED"
+PROVENANCE_SEED = "SEED"
+PROVENANCE_LEGACY = "LEGACY"
+PROVENANCES = (
+    PROVENANCE_EXPERT_AUTHORED,
+    PROVENANCE_EXPERT_IMPORT,
+    PROVENANCE_AI_GENERATED,
+    PROVENANCE_SEED,
+    PROVENANCE_LEGACY,
+)
+
+# How a version entered the active bank (``question_approvals.approval_kind``).
+APPROVAL_EXPERT_PUBLISH = "EXPERT_PUBLISH"
+APPROVAL_EXPERT_IMPORT = "EXPERT_IMPORT"
+APPROVAL_AI = "AI_APPROVAL"
+APPROVAL_PEER = "PEER_APPROVAL"
+APPROVAL_SEED = "SEED"
+APPROVAL_LEGACY = "LEGACY"
+# Kinds that count as a person vouching for the version.
+EXPERT_ATTESTATION_KINDS = (APPROVAL_EXPERT_PUBLISH, APPROVAL_EXPERT_IMPORT, APPROVAL_AI, APPROVAL_PEER)
+
+# What a person confirms before vouching for a question (an APPROVE review, an
+# AI approval or a verification). The automatic gate only shows a generated
+# question is not broken; these are the judgements it cannot make. Stored on
+# the review, so a rejection keeps which of them failed.
 REVIEW_CHECKLIST = ("answerable", "on_skill", "right_level", "discriminates", "rubric_fits")
 
 
@@ -57,7 +91,24 @@ def unconfirmed_items(checklist: Any) -> list[str]:
     confirmed = clean_checklist(checklist)
     return [key for key in REVIEW_CHECKLIST if not confirmed.get(key)]
 
+
 _PREFIX_LENGTH = len(SYSTEM_ACTOR_PREFIX)
+_ATTESTATION_KINDS_SQL = ", ".join(f"'{kind}'" for kind in EXPERT_ATTESTATION_KINDS)
+
+
+def human_attestation_sql(alias: str = "qv") -> str:
+    """SQL predicate: a person vouched for the version aliased ``alias``."""
+    human_review = (
+        "EXISTS (SELECT 1 FROM question_reviews tr "
+        f"WHERE tr.question_version_id = {alias}.id AND tr.decision = 'APPROVE' "
+        f"AND left(tr.reviewer_id, {_PREFIX_LENGTH}) <> '{SYSTEM_ACTOR_PREFIX}')"
+    )
+    expert_attestation = (
+        "EXISTS (SELECT 1 FROM question_approvals ta "
+        f"WHERE ta.question_version_id = {alias}.id AND ta.approval_kind IN ({_ATTESTATION_KINDS_SQL}) "
+        f"AND left(ta.approver_id, {_PREFIX_LENGTH}) <> '{SYSTEM_ACTOR_PREFIX}')"
+    )
+    return f"({human_review} OR {expert_attestation})"
 
 
 def trust_tier_sql(alias: str = "qv") -> str:
@@ -66,11 +117,6 @@ def trust_tier_sql(alias: str = "qv") -> str:
     ``alias`` is a code constant, never user input. No bound parameter is used,
     so the expression can be dropped into any query.
     """
-    human_review = (
-        "EXISTS (SELECT 1 FROM question_reviews tr "
-        f"WHERE tr.question_version_id = {alias}.id AND tr.decision = 'APPROVE' "
-        f"AND left(tr.reviewer_id, {_PREFIX_LENGTH}) <> '{SYSTEM_ACTOR_PREFIX}')"
-    )
     calibrated = (
         "EXISTS (SELECT 1 FROM question_calibrations tc "
         f"WHERE tc.question_version_id = {alias}.id AND tc.sample_size >= {CALIBRATION_MIN_SAMPLE}) "
@@ -80,7 +126,7 @@ def trust_tier_sql(alias: str = "qv") -> str:
     return (
         "(CASE "
         f"WHEN {alias}.status NOT IN ('APPROVED', 'CALIBRATED') THEN {GENERATED} "
-        f"WHEN NOT {human_review} THEN {INITIAL} "
+        f"WHEN NOT {human_attestation_sql(alias)} THEN {INITIAL} "
         f"WHEN {alias}.status = 'CALIBRATED' OR ({calibrated}) THEN {CALIBRATED} "
         f"ELSE {REVIEWED} END)"
     )
@@ -115,15 +161,29 @@ def trust_summary(tiers: list[str]) -> dict[str, int]:
 
 
 __all__ = [
+    "APPROVAL_AI",
+    "APPROVAL_EXPERT_IMPORT",
+    "APPROVAL_EXPERT_PUBLISH",
+    "APPROVAL_LEGACY",
+    "APPROVAL_PEER",
+    "APPROVAL_SEED",
     "CALIBRATED",
     "CALIBRATION_MIN_SAMPLE",
+    "EXPERT_ATTESTATION_KINDS",
     "GENERATED",
     "INITIAL",
+    "PROVENANCES",
+    "PROVENANCE_AI_GENERATED",
+    "PROVENANCE_EXPERT_AUTHORED",
+    "PROVENANCE_EXPERT_IMPORT",
+    "PROVENANCE_LEGACY",
+    "PROVENANCE_SEED",
     "REVIEWED",
     "SYSTEM_ACTOR_PREFIX",
     "TIER_BY_NAME",
     "TIER_NAMES",
     "VERIFICATION_REVIEW_TYPE",
+    "human_attestation_sql",
     "tier_name",
     "trust_summary",
     "trust_tier_sql",

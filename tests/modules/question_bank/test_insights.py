@@ -3,17 +3,17 @@
 from src.modules.question_bank import insights
 
 
-def test_who_decides_what() -> None:
-    assert insights.can_decide("REVISE", "ACCEPT", {"QUESTION_AUTHOR"})
-    assert not insights.can_decide("RETIRE", "ACCEPT", {"QUESTION_AUTHOR"})
-    assert insights.can_decide("RETIRE", "ACCEPT", {"ADMIN"})
-    assert insights.can_decide("VARIANT", "DISMISS", {"ADMIN"})
-    assert not insights.can_decide("VARIANT", "DISMISS", {"QUESTION_AUTHOR"})
-    assert not insights.can_decide("REVISE", "DISMISS", {"QUESTION_AUTHOR"})
-    # Retired roles (folded into ADMIN on 28/10) decide nothing.
+def test_only_the_expert_decides_a_finding() -> None:
+    """Expert-ownership plan, phase 4: every finding is the interview expert's call."""
+    for kind in ("REVISE", "DIFFICULTY", "RUBRIC_GAP", "VARIANT", "RETIRE", "DUPLICATE"):
+        for decision in ("ACCEPT", "DISMISS"):
+            assert insights.can_decide(kind, decision, {"QUESTION_AUTHOR"})
+            # An admin runs the analysis and reads the findings; it never decides one.
+            assert not insights.can_decide(kind, decision, {"ADMIN"})
+            assert not insights.can_decide(kind, decision, {"ADMIN", "QUESTION_AUTHOR"})
+    # Retired roles decide nothing.
     assert not insights.can_decide("RETIRE", "ACCEPT", {"QUESTION_BANK_ADMIN"})
     assert not insights.can_decide("VARIANT", "DISMISS", {"QUESTION_REVIEWER"})
-    assert insights.can_decide("DUPLICATE", "ACCEPT", {"ADMIN"})
 
 
 def test_calibration_rows_store_scores_on_a_zero_to_one_scale() -> None:

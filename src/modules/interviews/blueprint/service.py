@@ -2,10 +2,12 @@
 
 Roles:
 
-* Interview expert (QUESTION_AUTHOR): creates a type ("Kỹ thuật nhanh"), or a
-  new DRAFT version of an existing one; edits only their own draft; submits it.
-* Admin: activates or rejects a version written by someone else (four-eyes
-  rule, one step); lists or hides types, orders them, picks the default.
+* Interview expert (QUESTION_AUTHOR, not an ADMIN account): creates a type
+  ("Ky thuat nhanh"), or a new DRAFT version of an existing one; edits only
+  their own draft; submits it; an expert other than the author activates or
+  rejects it (four-eyes rule, one step).
+* Admin: reads; lists or hides types, orders them, picks the default, once the
+  type has an expert-activated version. Never creates, edits or decides content.
 * Candidate: chooses a listed type when starting a session (default
   pre-selected). The session freezes that type's ACTIVE SQL version at planning
   time, so later versions never change it. Demo sessions use the SQL default.
@@ -30,7 +32,7 @@ from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.roles import ADMIN, CANDIDATE
+from src.core.roles import ADMIN, CANDIDATE, QUESTION_AUTHOR
 from src.modules.interviews.core.session_policy.blueprint import (
     InterviewBlueprint,
     blueprint_from_payload,
@@ -71,10 +73,15 @@ def _clean(value: str | None, limit: int) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
+def _is_expert(roles: list[str]) -> bool:
+    """An expert account: holds QUESTION_AUTHOR and is not an ADMIN account."""
+    return QUESTION_AUTHOR in roles and ADMIN not in roles
+
+
 def _view(row: dict[str, Any], *, actor_id: str, roles: list[str]) -> dict[str, Any]:
     blueprint = blueprint_from_payload(_definition(row))
     own = str(row["created_by"]) == str(actor_id)
-    is_admin = ADMIN in roles
+    expert = _is_expert(roles)
     status = row["status"]
     return {
         "id": row["id"],
@@ -97,11 +104,11 @@ def _view(row: dict[str, Any], *, actor_id: str, roles: list[str]) -> dict[str, 
         "preview": blueprint.preview(),
         "activationErrors": blueprint.activation_errors(),
         "actions": {
-            "edit": status == "DRAFT" and own,
-            "submit": status == "DRAFT" and own,
-            # Four-eyes rule: the author never activates their own version.
-            "activate": status == "IN_REVIEW" and is_admin and not own,
-            "reject": status == "IN_REVIEW" and is_admin and not own,
+            "edit": status == "DRAFT" and own and expert,
+            "submit": status == "DRAFT" and own and expert,
+            # Four-eyes rule: another expert, never the author and never an admin.
+            "activate": status == "IN_REVIEW" and expert and not own,
+            "reject": status == "IN_REVIEW" and expert and not own,
         },
     }
 
@@ -242,6 +249,7 @@ async def list_types(db: AsyncSession, *, actor_id: str, roles: list[str]) -> di
     ]
     stats = await _stats(db)
     is_admin = ADMIN in roles
+    expert = _is_expert(roles)
     empty = {"sessions": 0, "completionRate": None, "averageScore": None}
     items = []
     for type_row in types:
@@ -262,10 +270,14 @@ async def list_types(db: AsyncSession, *, actor_id: str, roles: list[str]) -> di
                 "stats": stats.get(type_row["id"], empty),
                 "versions": [_view(v, actor_id=actor_id, roles=roles) for v in own_versions],
                 "actions": {
-                    "newDraft": True,
-                    # The default type is always offered; hiding it would leave candidates without one.
-                    "toggleListed": is_admin and not type_row["is_default"],
-                    "makeDefault": is_admin and type_row["is_listed"] and not type_row["is_default"],
+                    "newDraft": expert,
+                    # Admin release controls, only on a type the expert activated. The
+                    # default type is always offered; hiding it would leave candidates without one.
+                    "toggleListed": is_admin and active is not None and not type_row["is_default"],
+                    "makeDefault": is_admin
+                    and active is not None
+                    and type_row["is_listed"]
+                    and not type_row["is_default"],
                 },
             }
         )
@@ -480,10 +492,10 @@ async def submit(db: AsyncSession, version_id: str, *, actor_id: str, roles: lis
         ),
         {"id": version_id},
     )
-    # Every admin but the author can activate it (four-eyes rule).
+    # Every expert but the author can activate it (four-eyes rule).
     await notify_role(
         db,
-        ADMIN,
+        QUESTION_AUTHOR,
         type_=NOTIFICATION_TYPE,
         title="Kiểu phỏng vấn chờ duyệt",
         message=f"{row['name']} (phiên bản {row['version']}) đã được gửi duyệt.",
@@ -504,9 +516,12 @@ async def decide(
     activate: bool,
     note: str = "",
 ) -> dict[str, Any]:
-    """Activate (retiring the type's previous ACTIVE version) or reject an IN_REVIEW version."""
-    if ADMIN not in roles:
-        raise BlueprintError(403, "admin_only")
+    """Activate (retiring the type's previous ACTIVE version) or reject an IN_REVIEW version.
+
+    An expert other than the author decides (plan phase 7); an admin account cannot.
+    """
+    if not _is_expert(roles):
+        raise BlueprintError(403, "expert_only")
     row = await _row(db, version_id, lock=True)
     if row["status"] != "IN_REVIEW":
         raise BlueprintError(409, "not_in_review")
@@ -574,10 +589,16 @@ async def update_type(
     is_default: bool | None = None,
     display_order: int | None = None,
 ) -> dict[str, Any]:
-    """Admin: show or hide a type, make it the default, or move it in the list."""
+    """Admin: show or hide a type, make it the default, or move it in the list.
+
+    Release configuration only, on a type whose version an expert activated: a
+    draft or unapproved blueprint can never be offered to candidates this way.
+    """
     if ADMIN not in roles:
         raise BlueprintError(403, "admin_only")
     row = await _type_row(db, blueprint_id, lock=True)
+    if not row["active_version_id"] and (is_listed or is_default):
+        raise BlueprintError(409, "no_active_version")
     listed = row["is_listed"] if is_listed is None else is_listed
     if row["is_default"] and not listed:
         raise BlueprintError(409, "default_must_be_listed")

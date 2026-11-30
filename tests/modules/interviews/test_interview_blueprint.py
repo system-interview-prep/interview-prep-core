@@ -182,10 +182,15 @@ def test_four_eyes_rule_on_actions() -> None:
     expert, admin = "expert-1", "admin-1"
     draft = _view(_row("DRAFT", expert), actor_id=expert, roles=["QUESTION_AUTHOR"])["actions"]
     assert draft["edit"] and draft["submit"] and not draft["activate"]
+    review_by_peer = _view(_row("IN_REVIEW", expert), actor_id="expert-2", roles=["QUESTION_AUTHOR"])["actions"]
+    assert review_by_peer["activate"] and review_by_peer["reject"]
+    own_by_expert = _view(_row("IN_REVIEW", expert), actor_id=expert, roles=["QUESTION_AUTHOR"])["actions"]
+    assert not own_by_expert["activate"]
+    # An admin account reads only: no activation, even on someone else's version.
     review_by_admin = _view(_row("IN_REVIEW", expert), actor_id=admin, roles=["ADMIN"])["actions"]
-    assert review_by_admin["activate"] and review_by_admin["reject"]
-    own_by_admin = _view(_row("IN_REVIEW", admin), actor_id=admin, roles=["ADMIN"])["actions"]
-    assert not own_by_admin["activate"]
+    assert not review_by_admin["activate"] and not review_by_admin["reject"]
+    both = _view(_row("IN_REVIEW", expert), actor_id=admin, roles=["ADMIN", "QUESTION_AUTHOR"])["actions"]
+    assert not both["activate"]
     other_expert = _view(_row("DRAFT", expert), actor_id="expert-2", roles=["QUESTION_AUTHOR"])["actions"]
     assert not other_expert["edit"]
 
@@ -200,7 +205,7 @@ def test_blueprint_api_requires_an_internal_role(client) -> None:
         for route in router.routes
         if route.path.endswith(("/activate", "/reject"))
     }
-    assert guards and all(any("require_admin" in name for name in names) for names in guards.values())
+    assert guards and all(any("require_expert" in name for name in names) for names in guards.values())
 
 
 def test_preview_endpoint_logic_reports_overflow() -> None:

@@ -48,16 +48,17 @@ def test_a_person_cannot_vouch_with_an_unticked_item() -> None:
     assert "extra" not in clean_checklist(partly) and clean_checklist(partly)["on_skill"] is False
 
 
-def _verify(status="APPROVED", created_by="other", roles=("ADMIN",), tier=1):
+def _verify(status="APPROVED", created_by="other", roles=("QUESTION_AUTHOR",), tier=1):
     return version_actions(
         status=status, created_by=created_by, actor_id="me", roles=roles, has_rubric=True,
         approve_reviews=0, trust_tier=tier,
     )["verify"]
 
 
-def test_only_an_admin_verifies_an_approved_version_nobody_reviewed() -> None:
+def test_only_an_expert_verifies_an_approved_version_nobody_reviewed() -> None:
     assert _verify()["allowed"]
-    assert _verify(roles=("QUESTION_AUTHOR",))["reason"] == "no_role"
+    assert _verify(roles=("ADMIN",))["reason"] == "admin_read_only"
+    assert _verify(roles=("CANDIDATE",))["reason"] == "no_role"
     assert _verify(status="IN_REVIEW", tier=0)["reason"] == "not_approved"
     assert _verify(tier=2)["reason"] == "already_reviewed"
     assert _verify(created_by="me")["reason"] == "own_question"

@@ -162,3 +162,12 @@ class ReviewRequest(BaseModel):
 
 class ApproveRequest(BaseModel):
     approval_policy_version: str = Field(alias="approvalPolicyVersion", min_length=1, max_length=32)
+    # What the expert confirmed before approving (trust.REVIEW_CHECKLIST); every item must be ticked.
+    checklist: dict = Field(default_factory=dict)
+    comment: str | None = Field(default=None, max_length=2000)
+
+
+class PublishRequest(BaseModel):
+    approval_policy_version: str = Field(
+        alias="approvalPolicyVersion", default="qb-expert-publish-v1", min_length=1, max_length=32
+    )

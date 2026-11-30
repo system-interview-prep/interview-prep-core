@@ -78,6 +78,9 @@ class InterviewQuestionVersion(QuestionBankBase):
     )
     # Where the question was written from: links, or a citation when there is no link.
     source_refs: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    # Where the version came from (trust.PROVENANCES): EXPERT_AUTHORED, EXPERT_IMPORT,
+    # AI_GENERATED, SEED, or LEGACY when the origin of an old row is unknown.
+    provenance: Mapped[str] = mapped_column(String(32), nullable=False, server_default="LEGACY")
     created_by: Mapped[str] = mapped_column(String(36), nullable=False)
     created_at: Mapped[datetime] = _now()
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -276,6 +279,9 @@ class QuestionApproval(QuestionBankBase):
     )
     approver_id: Mapped[str] = mapped_column(String(36), nullable=False)
     approval_policy_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    # How the version entered the active bank (trust.EXPERT_ATTESTATION_KINDS and
+    # SEED/LEGACY): expert publish or import, AI approval, peer approval.
+    approval_kind: Mapped[str] = mapped_column(String(32), nullable=False, server_default="LEGACY")
     approved_at: Mapped[datetime] = _now()
 
 

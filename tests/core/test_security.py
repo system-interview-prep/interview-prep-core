@@ -12,6 +12,7 @@ from src.core.security import (
     current_user,
     hash_password,
     require_admin,
+    require_expert,
     require_roles,
     verify_password,
 )
@@ -87,6 +88,17 @@ async def test_actor_guard_allows_assigned_actor_and_admin() -> None:
     assert (await guard({"sub": "admin", "roles": ["ADMIN"]}))["sub"] == "admin"
     with pytest.raises(HTTPException):
         await guard({"sub": "candidate", "roles": ["CANDIDATE"]})
+
+
+@pytest.mark.asyncio
+async def test_expert_guard_refuses_admin_accounts() -> None:
+    """Content mutations: the expert only; the admin override never applies."""
+    guard = require_expert()
+    assert (await guard({"sub": "expert", "roles": ["QUESTION_AUTHOR"]}))["sub"] == "expert"
+    for roles in (["ADMIN"], ["ADMIN", "QUESTION_AUTHOR"], ["CANDIDATE"], []):
+        with pytest.raises(HTTPException) as error:
+            await guard({"sub": "u", "roles": roles})
+        assert error.value.status_code == 403
 
 
 @pytest.mark.asyncio

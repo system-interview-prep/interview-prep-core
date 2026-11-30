@@ -1,18 +1,19 @@
 """What the signed-in person may do with one question version, and why not.
 
 The service and the router guards stay the authority (they re-check every
-call). This read model lets the admin page show only the buttons that will
+call). This read model lets the question page show only the buttons that will
 work, with the reason when one is locked ("you wrote this question"), and
 lets the list answer "what is waiting for me".
 
-Roles (``src/core/roles.py``):
+Roles (``src/core/roles.py``), per the expert-ownership plan (29/11):
 
-* QUESTION_AUTHOR: write drafts, edit and submit their own, start revisions.
-* ADMIN: also reviews someone else's version in review and gives the final
-  approval (needs at least one APPROVE review), but never on their own version
-  (four-eyes rule). ADMIN also verifies an approved version nobody reviewed
-  (the seeded bank; ``trust.py`` tier 1). Since 28/10 the former QUESTION_REVIEWER and
-  QUESTION_BANK_ADMIN roles are folded into ADMIN and grant nothing.
+* QUESTION_AUTHOR (interview expert): owns the content. Writes drafts, edits
+  and publishes their own; imports; reviews, approves or rejects a version
+  someone else submitted (AI proposals in particular); starts revisions;
+  verifies the seeded bank; retires questions.
+* ADMIN: reads the bank and its reports; never changes content. An ADMIN
+  account gets ``admin_read_only`` on every content action, even when it also
+  holds QUESTION_AUTHOR (content work needs a separate expert account).
 """
 
 from __future__ import annotations
@@ -32,10 +33,21 @@ REVIEW_TYPES = ("CONTENT", "DIFFICULTY", "FAIRNESS")
 # "My work" buckets of the question list.
 WORK_BUCKETS = ("drafts", "changes", "review", "approve")
 
+CONTENT_ACTIONS = ("edit", "submit", "publish", "review", "approve", "revise", "verify", "retire")
 
-def _has(roles: Iterable[str], *wanted: str) -> bool:
-    held = {str(role).upper() for role in roles}
-    return ADMIN in held or bool(held.intersection(wanted))
+
+def _held(roles: Iterable[str]) -> set[str]:
+    return {str(role).upper() for role in roles}
+
+
+def is_admin(roles: Iterable[str]) -> bool:
+    return ADMIN in _held(roles)
+
+
+def is_expert(roles: Iterable[str]) -> bool:
+    """An expert account: holds QUESTION_AUTHOR and is not an ADMIN account."""
+    held = _held(roles)
+    return QUESTION_AUTHOR in held and ADMIN not in held
 
 
 def _allowed() -> dict[str, Any]:
@@ -53,25 +65,28 @@ def version_actions(
     actor_id: str,
     roles: Iterable[str],
     has_rubric: bool,
-    approve_reviews: int,
+    approve_reviews: int = 0,
     trust_tier: int | None = None,
+    retired: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """One entry per action: ``{"allowed": bool, "reason": code | None}``.
 
-    Reason codes: ``no_role``, ``not_author``, ``own_question``,
-    ``not_editable``, ``not_in_review``, ``needs_rubric``,
-    ``needs_approve_review``, ``not_finished``, ``not_approved``,
-    ``already_reviewed``.
+    Reason codes: ``no_role``, ``admin_read_only``, ``not_author``,
+    ``own_question``, ``not_editable``, ``not_in_review``, ``needs_rubric``,
+    ``not_finished``, ``not_approved``, ``already_reviewed``, ``retired``.
+    ``approve_reviews`` is kept for callers that still send it; approval no
+    longer waits for a prior APPROVE review.
     """
+    del approve_reviews
     roles = list(roles)
     status = str(status or "").upper()
     own = bool(created_by) and str(created_by) == str(actor_id)
-    author = _has(roles, QUESTION_AUTHOR)
-    reviewer = approver = _has(roles)
+    if is_admin(roles):
+        return {action: _locked("admin_read_only") for action in CONTENT_ACTIONS}
+    if not is_expert(roles):
+        return {action: _locked("no_role") for action in CONTENT_ACTIONS}
 
     def author_action(*, needs_rubric: bool) -> dict[str, Any]:
-        if not author:
-            return _locked("no_role")
         if status not in EDITABLE_STATUSES:
             return _locked("not_editable")
         if not own:
@@ -80,36 +95,16 @@ def version_actions(
             return _locked("needs_rubric")
         return _allowed()
 
-    if not reviewer:
-        review = _locked("no_role")
-    elif status not in REVIEW_STATUSES:
-        review = _locked("not_in_review")
+    if status not in REVIEW_STATUSES:
+        review = approve = _locked("not_in_review")
     elif own:
-        review = _locked("own_question")
+        review = approve = _locked("own_question")
     else:
-        review = _allowed()
+        review = approve = _allowed()
 
-    if not approver:
-        approve = _locked("no_role")
-    elif status not in REVIEW_STATUSES:
-        approve = _locked("not_in_review")
-    elif own:
-        approve = _locked("own_question")
-    elif approve_reviews < 1:
-        approve = _locked("needs_approve_review")
-    else:
-        approve = _allowed()
+    revise = _allowed() if status in REVISABLE_STATUSES else _locked("not_finished")
 
-    if not author:
-        revise = _locked("no_role")
-    elif status not in REVISABLE_STATUSES:
-        revise = _locked("not_finished")
-    else:
-        revise = _allowed()
-
-    if not reviewer:
-        verify = _locked("no_role")
-    elif status not in {"APPROVED", "CALIBRATED"}:
+    if status not in {"APPROVED", "CALIBRATED"}:
         verify = _locked("not_approved")
     elif trust_tier != INITIAL:
         verify = _locked("already_reviewed")
@@ -118,13 +113,23 @@ def version_actions(
     else:
         verify = _allowed()
 
+    if retired:
+        retire = _locked("retired")
+    elif status not in {"APPROVED", "CALIBRATED"}:
+        retire = _locked("not_approved")
+    else:
+        retire = _allowed()
+
     return {
         "edit": author_action(needs_rubric=False),
         "submit": author_action(needs_rubric=True),
+        # The expert publishes their own draft straight into the active bank.
+        "publish": author_action(needs_rubric=True),
         "review": review,
         "approve": approve,
         "revise": revise,
         "verify": verify,
+        "retire": retire,
     }
 
 
@@ -141,20 +146,13 @@ def work_filter(bucket: str | None) -> str | None:
             "WHERE r.question_version_id = qv.id AND r.reviewer_id = :me)"
         )
     if bucket == "approve":
-        return (
-            "qv.status IN ('IN_REVIEW', 'PILOT_READY') AND qv.created_by <> :me "
-            "AND EXISTS (SELECT 1 FROM question_reviews r "
-            "WHERE r.question_version_id = qv.id AND r.decision = 'APPROVE')"
-        )
+        # Everything waiting for an expert decision that is not the person's own.
+        return "qv.status IN ('IN_REVIEW', 'PILOT_READY') AND qv.created_by <> :me"
     return None
 
 
 def work_buckets_for(roles: Iterable[str]) -> list[str]:
-    """The buckets that make sense for these roles (an author has no approval queue)."""
-    roles = list(roles)
-    buckets: list[str] = []
-    if _has(roles, QUESTION_AUTHOR):
-        buckets += ["drafts", "changes"]
-    if _has(roles):
-        buckets += ["review", "approve"]
-    return buckets
+    """The buckets that make sense for these roles (an admin has no content queue)."""
+    if is_expert(roles):
+        return ["drafts", "changes", "review", "approve"]
+    return []

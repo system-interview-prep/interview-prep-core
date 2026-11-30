@@ -112,8 +112,13 @@ async def test_authored_question_reaches_selector_for_skill_and_career_targets()
                 {"reviewType": "CONTENT", "decision": "APPROVE", "checklist": CONFIRMED}
             )
             await service.record_review(draft.id, reviewer, approve_review)
-            approved = await service.approve(draft.id, approver, "qb-approval-v1")
+            approved = await service.approve(draft.id, approver, "qb-approval-v1", CONFIRMED)
             assert approved.status == "APPROVED"
+            kind = await db.scalar(
+                text("SELECT approval_kind FROM question_approvals WHERE question_version_id = :id"),
+                {"id": approved.id},
+            )
+            assert kind == "PEER_APPROVAL"
 
             # P1 stamps parser targets with `internal-2026.1`; the selector bridges it.
             skill_target = {"conceptId": skill, "taxonomyVersion": "internal-2026.1", "rationale": {}}
@@ -259,6 +264,20 @@ async def test_import_commit_writes_selector_mappings_and_rejects_duplicates() -
             assert run.valid_rows == 1, (await importer.rows(run.id))[0].validation_errors
             committed = await importer.commit(run.id, author, "it-key-1")
             version_id = committed[0].draft_question_version_id
+            # The expert's committed row goes live at once (plan phase 2): no admin step.
+            live = (
+                await db.execute(
+                    text(
+                        "SELECT qv.status, qv.provenance, a.approval_kind, q.current_approved_version_id "
+                        "FROM interview_question_versions qv JOIN interview_questions q ON q.id = qv.question_id "
+                        "LEFT JOIN question_approvals a ON a.question_version_id = qv.id WHERE qv.id = :id"
+                    ),
+                    {"id": version_id},
+                )
+            ).mappings().one()
+            assert live["status"] == "APPROVED" and live["provenance"] == "EXPERT_IMPORT"
+            assert live["approval_kind"] == "EXPERT_IMPORT" and live["current_approved_version_id"] == version_id
+            assert committed[0].validation_warnings == []
             purposes = set(
                 (
                     await db.execute(
@@ -326,7 +345,7 @@ async def test_revision_replaces_the_approved_version_only_once_approved() -> No
             async def approve(version_id):
                 await service.submit(version_id, author)
                 await service.record_review(version_id, reviewer, review)
-                return await service.approve(version_id, reviewer, "qb-approval-v1")
+                return await service.approve(version_id, reviewer, "qb-approval-v1", CONFIRMED)
 
             v1 = await service.create_draft(
                 CreateQuestionDraftRequest.model_validate({

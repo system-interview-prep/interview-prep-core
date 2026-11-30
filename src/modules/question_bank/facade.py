@@ -1,8 +1,9 @@
 """Public Question Bank contract for other modules.
 
 The interview selector uses it to file machine-generated questions for a skill
-the bank does not cover yet. They enter the normal review queue (IN_REVIEW)
-under a dedicated author id, so reviewers can approve them into the bank.
+the bank does not cover yet. They enter the expert review queue (IN_REVIEW)
+under a dedicated author id with provenance AI_GENERATED; only an interview
+expert can approve them into the active bank.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from src.modules.question_bank.service import QuestionBankService
 from src.modules.question_bank.trust import (
     GENERATED,
     INITIAL,
+    PROVENANCE_AI_GENERATED,
     trust_summary,
     trust_tier_sql,
     trust_tiers,
@@ -81,7 +83,9 @@ async def file_generated_question(
         rubric = AttachRubricRequest(
             criteria=[RubricCriterionInput.model_validate(item) for item in criteria]
         )
-        version = await service.create_draft(draft, GENERATED_QUESTION_AUTHOR)
+        version = await service.create_draft(
+            draft, GENERATED_QUESTION_AUTHOR, provenance=PROVENANCE_AI_GENERATED
+        )
         await service.attach_rubric(version.id, GENERATED_QUESTION_AUTHOR, rubric)
         await service.submit(version.id, GENERATED_QUESTION_AUTHOR)
     except (HTTPException, ValueError) as exc:
