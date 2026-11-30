@@ -34,6 +34,7 @@ def test_content_mutations_are_expert_only_and_reads_admit_the_admin() -> None:
         ("POST", "/admin/question-bank/imports/{import_id}/commit"),
         ("GET", "/admin/question-bank/imports/{import_id}/rows/{row_id}"),
         ("PATCH", "/admin/question-bank/imports/{import_id}/rows/{row_id}"),
+        ("DELETE", "/admin/question-bank/imports/{import_id}/rows/{row_id}"),
         ("PATCH", "/admin/question-bank/question-versions/{version_id}"),
         ("PUT", "/admin/question-bank/question-versions/{version_id}/rubric"),
         ("POST", "/admin/question-bank/question-versions/{version_id}/submit"),

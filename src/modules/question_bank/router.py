@@ -207,6 +207,19 @@ async def patch_import_row(
     return _import_row_view(row)
 
 
+@router.delete("/imports/{import_id}/rows/{row_id}")
+async def delete_import_row(
+    import_id: UUID,
+    row_id: UUID,
+    _: dict = Depends(_expert),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Remove a staged row the expert does not want imported."""
+    result = await QuestionImportService(db).delete_row(import_id, row_id)
+    await db.commit()
+    return result
+
+
 @router.get("/imports/{import_id}/report")
 async def import_report(
     import_id: UUID,

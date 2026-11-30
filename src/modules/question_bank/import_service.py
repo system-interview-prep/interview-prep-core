@@ -166,6 +166,21 @@ class QuestionImportService:
         await self.db.flush()
         return row
 
+    async def delete_row(self, import_id: UUID, row_id: UUID) -> dict:
+        """Drop one staged row before commit; the run's counters follow."""
+        row = await self.row(import_id, row_id)
+        import_run = await self.summary(import_id)
+        if import_run.status != "READY_FOR_REVIEW":
+            raise HTTPException(409, "Only imports awaiting review can be edited.")
+        await self.db.delete(row)
+        await self.db.flush()
+        all_rows = await self.rows(import_id)
+        import_run.total_rows = len(all_rows)
+        import_run.valid_rows = sum(item.status == "VALID" for item in all_rows)
+        import_run.error_rows = sum(item.status == "ERROR" for item in all_rows)
+        await self.db.flush()
+        return {"rowId": str(row_id), "deleted": True, "totalRows": import_run.total_rows}
+
     async def report_csv(self, import_id: UUID) -> bytes:
         rows = await self.rows(import_id)
         stream = io.StringIO(newline="")
