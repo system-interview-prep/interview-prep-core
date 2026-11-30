@@ -168,20 +168,30 @@ async def get_import_rows(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     rows = await QuestionImportService(db).rows(import_id)
+    return {"items": [_import_row_view(row) for row in rows]}
+
+
+def _import_row_view(row) -> dict:
     return {
-        "items": [
-            {
-                "rowId": str(row.id),
-                "rowNumber": row.row_number,
-                "status": row.status,
-                "payload": row.normalized_payload,
-                "errors": row.validation_errors,
-                "warnings": row.validation_warnings,
-                "questionId": str(row.draft_question_id) if row.draft_question_id else None,
-            }
-            for row in rows
-        ]
+        "rowId": str(row.id),
+        "rowNumber": row.row_number,
+        "status": row.status,
+        "payload": row.normalized_payload,
+        "errors": row.validation_errors,
+        "warnings": row.validation_warnings,
+        "questionId": str(row.draft_question_id) if row.draft_question_id else None,
     }
+
+
+@router.get("/imports/{import_id}/rows/{row_id}")
+async def get_import_row(
+    import_id: UUID,
+    row_id: UUID,
+    _: dict = Depends(_expert),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """One staged row, for the row editor page."""
+    return _import_row_view(await QuestionImportService(db).row(import_id, row_id))
 
 
 @router.patch("/imports/{import_id}/rows/{row_id}")
@@ -194,7 +204,7 @@ async def patch_import_row(
 ) -> dict:
     row = await QuestionImportService(db).patch_row(import_id, row_id, payload)
     await db.commit()
-    return {"rowId": str(row.id), "status": row.status, "errors": row.validation_errors}
+    return _import_row_view(row)
 
 
 @router.get("/imports/{import_id}/report")

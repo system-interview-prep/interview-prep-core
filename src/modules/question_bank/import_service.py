@@ -116,7 +116,25 @@ class QuestionImportService:
         )
         return list(result)
 
-    async def patch_row(self, import_id: UUID, row_id: UUID, payload: dict) -> QuestionImportRow:
+    # What the expert may change on a staged row before commit. Identity
+    # (stable_key, version, locale) and the rubric stay as uploaded: a wrong
+    # rubric is fixed in the file, a wrong key would silently create a new question.
+    EDITABLE_FIELDS = frozenset({
+        "canonical_text",
+        "objective",
+        "question_type",
+        "difficulty_band",
+        "primary_competency_id",
+        "skill_ids",
+        "supporting_competency_ids",
+        "target_role_ids",
+        "expected_points",
+        "thinking_seconds",
+        "soft_answer_seconds",
+        "hard_answer_seconds",
+    })
+
+    async def row(self, import_id: UUID, row_id: UUID) -> QuestionImportRow:
         row = await self.db.scalar(
             select(QuestionImportRow).where(
                 QuestionImportRow.id == row_id, QuestionImportRow.import_id == import_id
@@ -124,22 +142,20 @@ class QuestionImportService:
         )
         if row is None:
             raise HTTPException(404, "Import row not found.")
+        return row
+
+    async def patch_row(self, import_id: UUID, row_id: UUID, payload: dict) -> QuestionImportRow:
+        row = await self.row(import_id, row_id)
         import_run = await self.summary(import_id)
         if import_run.status != "READY_FOR_REVIEW":
             raise HTTPException(409, "Only imports awaiting review can be edited.")
-        editable = {
-            "canonical_text",
-            "objective",
-            "primary_competency_id",
-            "soft_answer_seconds",
-            "hard_answer_seconds",
-        }
-        if set(payload).difference(editable):
+        if set(payload).difference(self.EDITABLE_FIELDS):
             raise HTTPException(422, "Payload contains non-editable import fields.")
         normalized = {**row.normalized_payload, **payload}
-        for key in ("soft_answer_seconds", "hard_answer_seconds"):
+        for key in ("thinking_seconds", "soft_answer_seconds", "hard_answer_seconds"):
             if isinstance(normalized.get(key), str) and normalized[key].strip().isdigit():
                 normalized[key] = int(normalized[key])
+        normalize_row_payload(normalized)
         errors = self._validate_payload(normalized)
         row.normalized_payload, row.validation_errors = normalized, errors
         row.status = "ERROR" if errors else "VALID"
