@@ -164,11 +164,17 @@ async def get_import(
 @router.get("/imports/{import_id}/rows")
 async def get_import_rows(
     import_id: UUID,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200, alias="pageSize"),
+    row_status: str | None = Query(None, alias="status", pattern="^(VALID|ERROR|COMMITTED)$"),
     _: dict = Depends(_expert),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    rows = await QuestionImportService(db).rows(import_id)
-    return {"items": [_import_row_view(row) for row in rows]}
+    """A page of light row items; the full payload is read per row."""
+    items, total, counts = await QuestionImportService(db).rows_page(
+        import_id, page=page, page_size=page_size, status=row_status
+    )
+    return {"items": items, "page": page, "pageSize": page_size, "total": total, "counts": counts}
 
 
 def _import_row_view(row) -> dict:

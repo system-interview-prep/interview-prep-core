@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, UploadFile
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.modules.question_bank.import_parser import (
@@ -133,6 +133,57 @@ class QuestionImportService:
         "soft_answer_seconds",
         "hard_answer_seconds",
     })
+
+    async def rows_page(
+        self, import_id: UUID, *, page: int, page_size: int, status: str | None
+    ) -> tuple[list[dict], int, dict[str, int]]:
+        """One page of the staged rows as light list items (no payload/rubric).
+
+        A 2,600-row upload is ~8 MB with full payloads; the list only needs the
+        key, the question text, the status and the errors.
+        """
+        await self.summary(import_id)
+        where = [QuestionImportRow.import_id == import_id]
+        counts_result = await self.db.execute(
+            select(QuestionImportRow.status, func.count())
+            .where(QuestionImportRow.import_id == import_id)
+            .group_by(QuestionImportRow.status)
+        )
+        counts = {str(row[0]): int(row[1]) for row in counts_result.all()}
+        if status:
+            where.append(QuestionImportRow.status == status)
+        count_query = select(func.count()).select_from(QuestionImportRow).where(*where)
+        total = int(await self.db.scalar(count_query) or 0)
+        result = await self.db.execute(
+            select(
+                QuestionImportRow.id,
+                QuestionImportRow.row_number,
+                QuestionImportRow.status,
+                QuestionImportRow.normalized_payload["stable_key"].astext,
+                QuestionImportRow.normalized_payload["canonical_text"].astext,
+                QuestionImportRow.validation_errors,
+                QuestionImportRow.validation_warnings,
+                QuestionImportRow.draft_question_id,
+            )
+            .where(*where)
+            .order_by(QuestionImportRow.row_number)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        items = [
+            {
+                "rowId": str(r[0]),
+                "rowNumber": r[1],
+                "status": r[2],
+                "stableKey": r[3] or "",
+                "canonicalText": r[4] or "",
+                "errors": r[5] or [],
+                "warnings": r[6] or [],
+                "questionId": str(r[7]) if r[7] else None,
+            }
+            for r in result.all()
+        ]
+        return items, total, counts
 
     async def row(self, import_id: UUID, row_id: UUID) -> QuestionImportRow:
         row = await self.db.scalar(
