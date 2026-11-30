@@ -13,6 +13,7 @@ from typing import Any
 
 from src.core.config import Settings
 from src.core.pipeline_events import ai_call_timer
+from src.modules.matching.rag.vector_store import text_embedding_store_from_env
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,7 @@ class OpenAIEmbeddingAdapter(EmbeddingAdapter):
         cache_dir: Path | None = None,
         timeout_seconds: float = 90.0,
         max_retries: int = 1,
+        store: object | None = None,
     ) -> None:
         from openai import OpenAI
 
@@ -84,6 +86,7 @@ class OpenAIEmbeddingAdapter(EmbeddingAdapter):
         self._model = model_name
         self._dimensions = dimensions
         self._cache_dir = cache_dir
+        self._store = store
 
     def _cache_path(self, text: str) -> Path | None:
         if self._cache_dir is None:
@@ -148,6 +151,19 @@ class OpenAIEmbeddingAdapter(EmbeddingAdapter):
         if not missing_positions:
             _last_outcome.set("disk_cache")
             return [vector for vector in vectors if vector is not None]
+        # Shared database cache (text_embeddings): what another run or instance embedded.
+        store = getattr(self, "_store", None)
+        if store is not None:
+            known = store.load([texts[index] for index in missing_positions])
+            for index in missing_positions:
+                vector = known.get(texts[index])
+                if vector is not None:
+                    vectors[index] = vector
+                    self._write_cached_vector(texts[index], vector)
+            missing_positions = [index for index in missing_positions if vectors[index] is None]
+            if not missing_positions:
+                _last_outcome.set("db_cache")
+                return [vector for vector in vectors if vector is not None]
         _last_outcome.set("ok")
 
         missing_texts = [texts[index] for index in missing_positions]
@@ -163,6 +179,8 @@ class OpenAIEmbeddingAdapter(EmbeddingAdapter):
         for index, text, vector in zip(missing_positions, missing_texts, generated, strict=True):
             vectors[index] = vector
             self._write_cached_vector(text, vector)
+        if store is not None:
+            store.save(dict(zip(missing_texts, generated, strict=True)), purpose=purpose)
         return [vector for vector in vectors if vector is not None]
 
 
@@ -183,4 +201,5 @@ def build_embedding_adapter_from_env() -> EmbeddingAdapter:
         api_key=settings.openai_api_key,
         cache_dir=cache_dir,
         timeout_seconds=settings.ai_request_timeout_seconds,
+        store=text_embedding_store_from_env(),
     )

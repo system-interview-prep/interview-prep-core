@@ -48,6 +48,8 @@ def _no_live_question_generation(monkeypatch: pytest.MonkeyPatch) -> None:
     # Cached model answers go to files in a temporary directory, never to the
     # llm_call_cache table of whatever database the developer is pointed at.
     monkeypatch.setattr(get_settings(), "llm_cache_backend", "file")
+    # Unit tests never touch the shared text_embeddings cache; the store tests build one directly.
+    monkeypatch.setattr(get_settings(), "embedding_db_cache_enabled", False)
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

@@ -54,10 +54,12 @@ def test_content_mutations_are_expert_only_and_reads_admit_the_admin() -> None:
         ("GET", "/admin/question-bank/coverage"),
         ("GET", "/admin/question-bank/suggestions"),
         ("POST", "/admin/question-bank/insights/run"),
+        ("GET", "/admin/question-bank/embeddings/status"),
     ]
     for key in reads:
         assert any(name.startswith("require_roles") for name in guards[key]), key
-    # The only admin write: the emergency switch, which needs a reason and is audited.
+    # Admin writes: the emergency switch (needs a reason) and the embedding reindex; both audited.
+    assert any(name.startswith("require_admin") for name in guards[("POST", "/admin/question-bank/embeddings/reindex")])
     assert any(name == "require_admin" for name in guards[("POST", "/admin/question-bank/questions/emergency-disable")])
 
 

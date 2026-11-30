@@ -211,6 +211,11 @@ class Settings(BaseSettings):
     embedding_dimension: int = 1024
     embedding_cache_enabled: bool = True
     embedding_cache_dir: str = "models_cache/embedding_cache"
+    # Vectors of JD requirements / CV evidence kept in text_embeddings by content
+    # hash, so the same text is embedded once across runs and instances.
+    embedding_db_cache_enabled: bool = True
+    # Embed active question-bank versions in the worker (publish, import, reindex).
+    question_embeddings_enabled: bool = True
 
     # Document extraction provider. Select the adapter used by CV and JD jobs.
     # Supported values: mineru (default) and paddleocr.

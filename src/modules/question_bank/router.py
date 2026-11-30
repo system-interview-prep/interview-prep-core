@@ -28,6 +28,10 @@ from src.core.security import require_admin, require_expert, require_roles
 from src.infrastructure.database import get_db
 from src.modules.question_bank import insights
 from src.modules.question_bank.difficulty import GUIDE_VERSION, difficulty_guide
+from src.modules.question_bank.embeddings import (
+    embedding_status,
+    enqueue_question_embeddings,
+)
 from src.modules.question_bank.facade import GENERATED_QUESTION_AUTHOR
 from src.modules.question_bank.import_parser import csv_template, xlsx_template
 from src.modules.question_bank.import_service import QuestionImportService
@@ -267,6 +271,9 @@ async def commit_import(
         for row in rows
     ]
     activated = sum(item["status"] in {"APPROVED", "CALIBRATED"} for item in created)
+    live_ids = [item["questionVersionId"] for item in created if item["status"] in {"APPROVED", "CALIBRATED"}]
+    if live_ids:
+        enqueue_question_embeddings(live_ids)
     await record_admin_action(
         db, actor, "IMPORT_QUESTIONS", target_id=import_id,
         detail={"created": len(created), "activated": activated, "drafts": len(created) - activated},
@@ -875,6 +882,7 @@ async def publish(
     """The expert publishes their own draft into the active bank (plan phase 2)."""
     policy = payload.approval_policy_version if payload else PublishRequest().approval_policy_version
     version = await QuestionBankService(db).publish(version_id, actor["sub"], policy)
+    enqueue_question_embeddings([str(version.id)])
     await db.commit()
     await record_admin_action(db, actor, "PUBLISH_QUESTION", target_id=version_id, detail={"policy": policy})
     return _version_response(version)
@@ -911,6 +919,7 @@ async def approve(
     version = await QuestionBankService(db).approve(
         version_id, actor["sub"], payload.approval_policy_version, payload.checklist, payload.comment
     )
+    enqueue_question_embeddings([str(version.id)])
     await notify_question_author(db, version, "APPROVED")
     await db.commit()
     await record_admin_action(db, actor, "APPROVE_QUESTION", target_id=version_id, detail={"provenance": version.provenance})
@@ -1037,6 +1046,35 @@ async def decide_bank_suggestion(
         detail={"decision": payload.decision, **outcome["result"], "note": payload.note},
     )
     return outcome
+
+
+class ReindexEmbeddingsRequest(BaseModel):
+    # Re-embed every active version even when its content hash is unchanged (model swap, repair).
+    force: bool = False
+
+
+@router.get("/embeddings/status")
+async def get_embedding_status(
+    _: dict = Depends(_read),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Live state of the question embeddings (plan phase 9): counts, model, last run."""
+    return await embedding_status(db)
+
+
+@router.post("/embeddings/reindex", status_code=status.HTTP_202_ACCEPTED)
+async def reindex_question_embeddings(
+    payload: ReindexEmbeddingsRequest | None = None,
+    # Operating the index is the admin's (plan 2.2: model/index/job/reindex); content is untouched.
+    actor: dict = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    force = bool(payload and payload.force)
+    queued = enqueue_question_embeddings(None, force=force)
+    await record_admin_action(
+        db, actor, "REINDEX_QUESTION_EMBEDDINGS", target_id=None, detail={"force": force, "queued": queued}
+    )
+    return {"queued": queued, "force": force}
 
 
 @router.post("/coverage/prepare", status_code=status.HTTP_202_ACCEPTED)
