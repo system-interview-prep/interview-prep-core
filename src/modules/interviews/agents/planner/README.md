@@ -43,5 +43,25 @@ freezing. Invalid output or provider failure uses the existing deterministic
 solver/selection and is traced. The Agent cannot author, edit, or introduce a
 Question Bank question during freeze.
 
+`search_question_bank` ranks inside that pool only; the pool the tool sees is
+the whole code-filtered candidate set of a target, not its best-ranked few.
+With `INTERVIEW_PLANNER_SEMANTIC_RETRIEVAL_ENABLED` (on by default, needs
+`QUESTION_EMBEDDINGS_ENABLED`; set false to compare against keyword-only
+ranking) the tool executor runs filtered retrieval (`retrieval.py`,
+`SemanticRanker`) for the targets each search call names: the query vector is
+the mean of the target's JD requirement vectors that matching already stored
+in `text_embeddings`, pgvector computes the cosine similarity for the pool's
+ids only (`question_embeddings`, worker-embedded; a vector whose content hash
+no longer matches the question is stale and ignored), and the tool returns the
+top-k ordered by that score, each candidate carrying its `semanticScore` and
+the target marked `rankedBy: semantic`. The model's `query` keywords only
+break ties and order candidates without a vector. No embedding provider is
+called during freeze: a target with no requirement text, no cached query
+vector or no candidate vectors keeps keyword ranking. What the Agent actually
+searched, and each target's status, is traced (`p2_semantic_retrieval`) and
+kept in the plan's `plannerDecision.retrieval`. The dynamic planner's
+feasible-subset options keep keyword ranking. Not yet in the query vector: the
+candidate's CV evidence, so ranking follows the job's target, not the person.
+
 The SQL plan row is the durable record for the contract snapshot and P1/P2
 planner decisions; no separate mutable agent memory is authoritative.

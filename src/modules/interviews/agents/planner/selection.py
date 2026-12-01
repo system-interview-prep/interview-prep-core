@@ -33,6 +33,12 @@ from src.modules.interviews.agents.planner.evidence import (
     project_evidence_from_dict,
     select_best_project,
 )
+from src.modules.interviews.agents.planner.retrieval import (
+    RETRIEVAL_VERSION,
+    SemanticRanker,
+    TargetRetrieval,
+    retrieval_enabled,
+)
 from src.modules.question_bank.facade import (
     GENERATED_QUESTION_AUTHOR,
     TRUST_GENERATED,
@@ -1543,7 +1549,11 @@ async def select_and_freeze_questions(
             # a planner/Question-Bank concern, not something P2 may re-decide.
             needed = max(1, int(target["targetQuestionCount"]))
             selected = available[:needed]
-            agent_pool = list(available[:_SUBSET_CANDIDATE_POOL])
+            # The Agent's search tool sees the whole code-filtered pool (not
+            # only the best-ranked few): filtered retrieval ranks inside it and
+            # the tool returns its top-k, so a fitting question further down
+            # the rule ranking can still be found.
+            agent_pool = list(available)
             blocked_drafts = 0
 
             if len(selected) < needed:
@@ -1627,6 +1637,24 @@ async def select_and_freeze_questions(
                         ],
                     }
                 )
+            # Filtered semantic retrieval: the search tool ranks a target's
+            # code-filtered pool by the stored vectors when the Agent's call
+            # names that target. The ranker rides along the context for the
+            # tool executor; its results are traced after the loop.
+            ranker: SemanticRanker | None = None
+            if retrieval_enabled():
+                ranker = SemanticRanker(
+                    db,
+                    job_id=session_row.get("job_id"),
+                    targets=[
+                        {"targetKey": target_key, "rationale": target.get("rationale") or {}}
+                        for target_key, target in target_by_key.items()
+                    ],
+                    candidate_ids_by_target={
+                        target_key: [candidate.question_version_id for candidate in pool]
+                        for target_key, pool in pool_by_target.items()
+                    },
+                )
             try:
                 proposal_context = {
                     "sessionId": str(session_row.get("id") or ""),
@@ -1642,6 +1670,8 @@ async def select_and_freeze_questions(
                     "difficulty": difficulty,
                     "targets": target_options,
                 }
+                if ranker is not None:
+                    proposal_context["semanticRanker"] = ranker
                 proposed = await question_selection_proposer(proposal_context)
                 proposed_by_target: dict[str, list[str]] = {}
                 for item in proposed:
@@ -1708,6 +1738,23 @@ async def select_and_freeze_questions(
                     reason=type(exc).__name__,
                     target_count=len(selected_by_target),
                 )
+            if ranker is not None:
+                retrieval_by_target: dict[str, TargetRetrieval] = dict(ranker.results)
+                trace_event(
+                    "planner",
+                    "p2_semantic_retrieval",
+                    session_id=session_row.get("id"),
+                    retrieval_version=RETRIEVAL_VERSION,
+                    searched_target_count=len(retrieval_by_target),
+                    ready_target_count=sum(1 for item in retrieval_by_target.values() if item.scores),
+                    target_count=len(pool_by_target),
+                    statuses={key: item.status for key, item in retrieval_by_target.items()},
+                    stale_vector_count=sum(item.stale_vectors for item in retrieval_by_target.values()),
+                )
+                planner_selection["retrieval"] = {
+                    "version": RETRIEVAL_VERSION,
+                    "targets": {key: item.to_payload() for key, item in retrieval_by_target.items()},
+                }
 
         for target_key, selected in selected_by_target.items():
             target = target_by_key[target_key]

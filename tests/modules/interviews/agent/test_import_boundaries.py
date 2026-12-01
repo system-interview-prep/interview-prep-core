@@ -91,6 +91,8 @@ EXEMPT = {
     # The Planner's bounded P1/P2 tools own their preparation persistence.
     "agents/planner/planner.py": ("sqlalchemy",),
     "agents/planner/selection.py": ("sqlalchemy",),
+    # P2 filtered retrieval reads the stored requirement/question vectors.
+    "agents/planner/retrieval.py": ("sqlalchemy",),
     "agents/planner/entry_gate.py": ("sqlalchemy",),
     "agents/evaluator/report.py": ("sqlalchemy",),
     # The candidate's report notifications are written in the report's transaction.

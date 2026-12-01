@@ -3,7 +3,11 @@
 * ``text_embeddings``: one vector per (content hash, model). Matching stores
   the vectors of JD requirements and CV evidence here, so the same text is
   embedded once and reused by every later run; a new run still rescores.
-* ``question_embeddings``: HNSW index for cosine search by the planner.
+* ``question_embeddings``: HNSW index for cosine search by the planner. That
+  table is owned by ``create_all`` at application start, which runs after
+  ``alembic upgrade head``; on a fresh database it does not exist yet, so the
+  index is created here only when the table exists and otherwise by the
+  bootstrap in ``question_bank/schema.py`` (same name, ``IF NOT EXISTS``).
 
 Revision ID: 20261130_0050
 Revises: 20261130_0049
@@ -38,8 +42,16 @@ def upgrade() -> None:
         """
     )
     op.execute(
-        "CREATE INDEX IF NOT EXISTS ix_question_embeddings_hnsw "
-        "ON question_embeddings USING hnsw (embedding vector_cosine_ops)"
+        """
+        DO $$
+        BEGIN
+            IF to_regclass('question_embeddings') IS NOT NULL THEN
+                CREATE INDEX IF NOT EXISTS ix_question_embeddings_hnsw
+                ON question_embeddings USING hnsw (embedding vector_cosine_ops);
+            END IF;
+        END
+        $$
+        """
     )
 
 

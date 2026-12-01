@@ -10,6 +10,11 @@
   Existing rows: a ``system-`` approver -> SEED, a person -> LEGACY (the former
   admin final approval). No review row is fabricated and no draft is published.
 
+The question-bank tables are owned by ``create_all`` at application start
+(``question_bank/schema.py``), which runs after ``alembic upgrade head``. On a
+fresh database they do not exist yet when this migration runs: the columns then
+come from the models, and the backfill is skipped (there is nothing to fill).
+
 Revision ID: 20261130_0049
 Revises: 20261129_0048
 """
@@ -36,26 +41,42 @@ def upgrade() -> None:
         "ADD COLUMN IF NOT EXISTS approval_kind VARCHAR(32) NOT NULL DEFAULT 'LEGACY'"
     )
     op.execute(
-        "UPDATE interview_question_versions SET provenance = 'AI_GENERATED' "
-        "WHERE provenance = 'LEGACY' AND created_by = 'system-question-generator'"
+        """
+        DO $$
+        BEGIN
+            IF to_regclass('interview_question_versions') IS NULL THEN
+                RETURN;
+            END IF;
+            UPDATE interview_question_versions SET provenance = 'AI_GENERATED'
+            WHERE provenance = 'LEGACY' AND created_by = 'system-question-generator';
+            UPDATE interview_question_versions SET provenance = 'SEED'
+            WHERE provenance = 'LEGACY' AND left(created_by, 7) = 'system-';
+            IF to_regclass('question_import_rows') IS NOT NULL THEN
+                UPDATE interview_question_versions v SET provenance = 'EXPERT_IMPORT'
+                WHERE v.provenance = 'LEGACY' AND EXISTS (SELECT 1 FROM question_import_rows r
+                WHERE r.draft_question_version_id = v.id AND r.status = 'COMMITTED');
+            END IF;
+            IF to_regclass('users') IS NOT NULL THEN
+                UPDATE interview_question_versions v SET provenance = 'EXPERT_AUTHORED'
+                WHERE v.provenance = 'LEGACY'
+                AND EXISTS (SELECT 1 FROM users u WHERE CAST(u.id AS TEXT) = v.created_by);
+            END IF;
+        END
+        $$
+        """
     )
     op.execute(
-        "UPDATE interview_question_versions SET provenance = 'SEED' "
-        "WHERE provenance = 'LEGACY' AND left(created_by, 7) = 'system-'"
-    )
-    op.execute(
-        "UPDATE interview_question_versions v SET provenance = 'EXPERT_IMPORT' "
-        "WHERE v.provenance = 'LEGACY' AND EXISTS (SELECT 1 FROM question_import_rows r "
-        "WHERE r.draft_question_version_id = v.id AND r.status = 'COMMITTED')"
-    )
-    op.execute(
-        "UPDATE interview_question_versions v SET provenance = 'EXPERT_AUTHORED' "
-        "WHERE v.provenance = 'LEGACY' "
-        "AND EXISTS (SELECT 1 FROM users u WHERE CAST(u.id AS TEXT) = v.created_by)"
-    )
-    op.execute(
-        "UPDATE question_approvals SET approval_kind = 'SEED' "
-        "WHERE approval_kind = 'LEGACY' AND left(approver_id, 7) = 'system-'"
+        """
+        DO $$
+        BEGIN
+            IF to_regclass('question_approvals') IS NULL THEN
+                RETURN;
+            END IF;
+            UPDATE question_approvals SET approval_kind = 'SEED'
+            WHERE approval_kind = 'LEGACY' AND left(approver_id, 7) = 'system-';
+        END
+        $$
+        """
     )
 
 

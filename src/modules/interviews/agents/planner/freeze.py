@@ -87,6 +87,10 @@ ToolCaller = Callable[..., Awaitable[list[ToolCall]]]
 class _SelectionState(TypedDict, total=False):
     context: dict[str, Any]
     catalog: dict[str, dict[str, Any]]
+    # targetKey -> questionVersionId -> cosine score (retrieval.py), filled when
+    # the Agent's search names the target. The raw map stays out of the model's
+    # context; the search result carries each returned candidate's score.
+    semantic_scores: dict[str, dict[str, float]]
     searched_target_keys: list[str]
     searched_item_ids: dict[str, list[str]]
     history: list[dict[str, Any]]
@@ -110,8 +114,23 @@ def _catalog_from_context(context: Mapping[str, Any]) -> dict[str, dict[str, Any
 
 
 def _search_catalog(
-    *, catalog: dict[str, dict[str, Any]], target_keys: list[str], query: str, limit: int
+    *,
+    catalog: dict[str, dict[str, Any]],
+    target_keys: list[str],
+    query: str,
+    limit: int,
+    semantic_scores: Mapping[str, Mapping[str, float]] | None = None,
 ) -> list[dict[str, Any]]:
+    """Rank each target's code-filtered pool and return its top ``limit`` entries.
+
+    Candidate pools with semantic scores (filtered retrieval, ``retrieval.py``)
+    rank by that score first and each returned candidate shows its
+    ``semanticScore``; the model's ``query`` keywords only break ties and
+    order candidates that have no vector, which come after scored ones.
+    Everything else (feasible-subset options, pools without vectors) keeps the
+    keyword ranking. The filter itself is never widened here: the pool is
+    whatever code put in the catalog.
+    """
     if not target_keys or len(set(target_keys)) != len(target_keys):
         raise ValueError("Search requires unique target keys")
     unknown = set(target_keys) - set(catalog)
@@ -121,19 +140,25 @@ def _search_catalog(
     results = []
     for target_key in target_keys:
         target = catalog[target_key]
+        is_options = target.get("options") is not None
         entries = target.get("options") or target.get("candidates") or []
-        ranked: list[tuple[int, int, dict[str, Any]]] = []
+        scores = {} if is_options else dict((semantic_scores or {}).get(target_key) or {})
+        ranked: list[tuple[int, float, int, int, dict[str, Any]]] = []
         for index, item in enumerate(entries):
             serialized = json.dumps(item, ensure_ascii=False).casefold()
-            score = sum(serialized.count(token) for token in tokens)
-            ranked.append((score, -index, item))
-        ranked.sort(key=lambda row: (row[0], row[1]), reverse=True)
-        selected = [row[2] for row in ranked[:limit]]
+            keyword_score = sum(serialized.count(token) for token in tokens)
+            semantic = scores.get(str(item.get("questionVersionId")))
+            if semantic is not None:
+                item = {**item, "semanticScore": round(semantic, 4)}
+            ranked.append((1 if semantic is not None else 0, semantic or 0.0, keyword_score, -index, item))
+        ranked.sort(key=lambda row: row[:4], reverse=True)
+        selected = [row[4] for row in ranked[:limit]]
         results.append(
             {
                 "targetKey": target_key,
                 "label": target.get("label"),
-                "options" if target.get("options") is not None else "candidates": selected,
+                "rankedBy": "semantic" if scores else "keyword",
+                "options" if is_options else "candidates": selected,
             }
         )
     return results
@@ -220,7 +245,9 @@ def _build_selection_graph(generate: ToolCaller):
             return {"error": "Planner P2 exhausted its tool-call limit"}
         context = state["context"]
         public_context = {
-            key: value for key, value in context.items() if key not in {"targets", "sessionId"}
+            key: value
+            for key, value in context.items()
+            if key not in {"targets", "sessionId", "semanticScores", "semanticRanker"}
         }
         public_context["targets"] = [
             {key: value for key, value in target.items() if key not in {"options", "candidates"}}
@@ -292,8 +319,20 @@ def _build_selection_graph(generate: ToolCaller):
                     or not 1 <= limit <= 12
                 ):
                     raise ValueError("Invalid Question Bank search arguments")
+                semantic_scores = {
+                    key: dict(value) for key, value in (state.get("semantic_scores") or {}).items()
+                }
+                ranker = state["context"].get("semanticRanker")
+                if ranker is not None and set(target_keys) <= set(state["catalog"]):
+                    # Filtered retrieval runs for the targets this call names.
+                    fetched = await ranker([key for key in target_keys if key not in semantic_scores])
+                    semantic_scores.update({key: dict(value) for key, value in fetched.items()})
                 rows = _search_catalog(
-                    catalog=state["catalog"], target_keys=target_keys, query=query, limit=limit
+                    catalog=state["catalog"],
+                    target_keys=target_keys,
+                    query=query,
+                    limit=limit,
+                    semantic_scores=semantic_scores,
                 )
                 searched = list(dict.fromkeys([*(state.get("searched_target_keys") or []), *target_keys]))
                 searched_item_ids = {
@@ -326,11 +365,13 @@ def _build_selection_graph(generate: ToolCaller):
                     returned_candidate_count=sum(
                         len(row.get("options") or row.get("candidates") or []) for row in rows
                     ),
+                    semantic_target_count=sum(1 for row in rows if row.get("rankedBy") == "semantic"),
                 )
                 return {
                     "history": history,
                     "searched_target_keys": searched,
                     "searched_item_ids": searched_item_ids,
+                    "semantic_scores": semantic_scores,
                 }
 
             normalized = _validate_selection(
@@ -393,9 +434,15 @@ async def propose_question_bank_selection(
     """Run the bounded LangGraph tool loop over a code-filtered bank catalog."""
     generate = generate or generate_tool_calls
     catalog = _catalog_from_context(context)
+    semantic_scores = context.get("semanticScores") or {}
+    if not isinstance(semantic_scores, Mapping) or not set(semantic_scores).issubset(catalog):
+        raise ValueError("Planner P2 semantic scores name a target outside the plan")
+    if context.get("semanticRanker") is not None and not callable(context["semanticRanker"]):
+        raise ValueError("Planner P2 semantic ranker must be callable")
     state: _SelectionState = {
         "context": dict(context),
         "catalog": catalog,
+        "semantic_scores": {key: dict(value) for key, value in semantic_scores.items()},
         "searched_target_keys": [],
         "searched_item_ids": {},
         "history": [],

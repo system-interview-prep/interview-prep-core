@@ -179,6 +179,11 @@ class Settings(BaseSettings):
     # are Product policy. When enabled, the JSON must satisfy PlannerPolicyConfig.
     interview_dynamic_planner_enabled: bool = False
     interview_planner_policy_json: str | None = None
+    # P2 `search_question_bank` ranks the code-filtered candidate pool by the
+    # stored requirement/question vectors (agents/planner/retrieval.py). A
+    # target without vectors keeps keyword ranking; needs question_embeddings_enabled.
+    # Set false to compare against keyword-only ranking.
+    interview_planner_semantic_retrieval_enabled: bool = True
     # Shared self-hosted model-service settings.  Modules consume these through
     # src.modules.ai rather than coupling themselves to a tunnel/provider.
     ai_model_url: str | None = None
