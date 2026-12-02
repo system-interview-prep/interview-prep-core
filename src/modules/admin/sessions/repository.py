@@ -1,6 +1,7 @@
 """Database access for admin interview and access-log views."""
 
 import json
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import text
@@ -37,19 +38,34 @@ def access_log_filter(kind: str) -> tuple[str, dict[str, Any]]:
     return "", {}
 
 
-def _session_filters(mode: str, search: str | None, report: str) -> tuple[str, dict[str, Any]]:
+def _session_filters(
+    mode: str, search: str | None, report: str,
+    start_date: datetime | None = None, end_date: datetime | None = None,
+    job_profile_id: str | None = None,
+) -> tuple[str, dict[str, Any]]:
     clause = "WHERE 1=1 " + _MODE_FILTERS.get(mode, "") + " " + _REPORT_FILTERS.get(report, "")
     params: dict[str, Any] = {}
     if search and search.strip():
         clause += " AND (LOWER(u.name) LIKE :kw OR LOWER(u.email) LIKE :kw)"
         params["kw"] = f"%{search.strip().lower()}%"
+    if start_date:
+        clause += " AND s.started_at >= :start_date"
+        params["start_date"] = start_date
+    if end_date:
+        clause += " AND s.started_at < :end_date"
+        params["end_date"] = end_date
+    if job_profile_id:
+        clause += " AND s.job_id = :job_profile_id"
+        params["job_profile_id"] = job_profile_id
     return clause, params
 
 
 async def list_sessions(
-    db: AsyncSession, *, mode: str, search: str | None, report: str, limit: int, offset: int
+    db: AsyncSession, *, mode: str, search: str | None, report: str, limit: int, offset: int,
+    start_date: datetime | None = None, end_date: datetime | None = None,
+    job_profile_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    where, params = _session_filters(mode, search, report)
+    where, params = _session_filters(mode, search, report, start_date, end_date, job_profile_id)
     base = (
         "FROM interview_sessions s LEFT JOIN users u ON s.user_id = u.id "
         "LEFT JOIN job_descriptions j ON j.id = s.job_id " + LATEST_EVALUATION + where

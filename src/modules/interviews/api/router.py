@@ -7,48 +7,53 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import current_user
+from src.core.http_errors import safe_detail
 from src.core.trace_logging import trace_event
 from src.infrastructure.database import get_db
 from src.modules.interviews.api.rate_limit import interview_rate_limiter
-from src.modules.interviews.application.runtime.agent_runtime import database_operations, run_interview_command
-from src.modules.interviews.application.runtime.chat_runtime import (
+from src.modules.interviews.graph.runtime import database_operations, run_interview_command
+from src.modules.interviews.vision.repository import attach_vision_assessment
+from src.modules.interviews.session.chat_runtime import (
     ChatRuntimeError,
     get_chat_runtime,
 )
-from src.modules.interviews.application.interview_blueprints import BlueprintError, resolve_blueprint
+from src.modules.interviews.blueprint.service import BlueprintError, resolve_blueprint
 from src.modules.interviews.core.session_policy.demo_mode import is_demo_duration
-from src.modules.interviews.application.progress import compare_with_previous, load_progress, set_weekly_goal
-from src.modules.interviews.application.progress.real_interviews import (
+from src.modules.interviews.progress import compare_with_previous, load_progress, set_weekly_goal
+from src.modules.interviews.progress.real_interviews import (
     delete_report,
     list_reports,
     readiness_snapshot,
     save_report,
 )
-from src.modules.interviews.application.runtime.session_reaper import CANDIDATE_LEFT_GRACE_MINUTES
-from src.modules.interviews.application.runtime.text_runtime import (
+from src.modules.interviews.jobs.evaluation_job import evaluation_status, schedule_evaluation
+from src.modules.interviews.session.candidate_presence import candidate_left, candidate_returned
+from src.modules.interviews.session.session_reaper import CANDIDATE_LEFT_GRACE_MINUTES
+from src.modules.interviews.session.text_runtime import (
     TurnStateError,
     answer_turn,
     ask_turn,
     complete_text_runtime,
     read_text_runtime,
 )
-from src.modules.interviews.evaluation.evaluation_engine import EvaluationGradingError
-from src.modules.interviews.evaluation.evaluation_service import (
+from src.modules.interviews.agents.evaluator.grading import EvaluationGradingError
+from src.modules.interviews.agents.evaluator.report import (
     EvaluationServiceError,
     get_session_evaluation,
 )
-from src.modules.interviews.planning.entry_gate import InterviewEntryBlocked, entry_policy, evaluate_entry
-from src.modules.interviews.planning.planner import (
+from src.modules.interviews.agents.planner.entry_gate import InterviewEntryBlocked, entry_policy, evaluate_entry
+from src.modules.interviews.agents.planner.planner import (
     PlannerPolicyConfigurationError,
     evaluate_session_match,
     read_session_plan,
 )
-from src.modules.interviews.planning.question_selector import (
+from src.modules.interviews.agents.planner.selection import (
     QuestionUnavailableError,
     read_frozen_turns,
 )
@@ -593,10 +598,23 @@ async def list_interview_sessions(
 _EMPTY_SUMMARY = {
     "overallScore": None,
     "evaluatedAt": None,
+    "evaluationStatus": "NONE",
     "competencyScores": [],
     "totalTurns": 0,
     "answeredTurns": 0,
 }
+
+
+def _evaluation_status_label(row: dict) -> str:
+    """GRADED | PENDING | FAILED | NOT_GRADABLE | NONE, from the job row (jobs/evaluation_job.py)."""
+    if row.get("overall_score") is not None or row.get("evaluated_at"):
+        return "GRADED"
+    job = str(row.get("job_status") or "").upper()
+    if job in ("QUEUED", "PROCESSING"):
+        return "PENDING"
+    if job in ("FAILED", "NOT_GRADABLE"):
+        return job
+    return "NONE"
 
 
 def _competency_summary(raw: object) -> list[dict]:
@@ -633,6 +651,7 @@ async def _session_summaries(db: AsyncSession, session_ids: list[str]) -> dict[s
             """
             SELECT s.id AS session_id,
                    ev.overall_score, ev.evaluated_at, ev.competency_scores,
+                   ej.status AS job_status,
                    COUNT(t.id) AS total_turns,
                    COUNT(t.id) FILTER (WHERE t.status = 'ANSWERED') AS answered_turns
             FROM interview_sessions s
@@ -643,9 +662,10 @@ async def _session_summaries(db: AsyncSession, session_ids: list[str]) -> dict[s
                 ORDER BY e.evaluated_at DESC
                 LIMIT 1
             ) ev ON TRUE
+            LEFT JOIN interview_evaluation_jobs ej ON ej.session_id = s.id
             LEFT JOIN interview_turns t ON t.session_id = s.id
             WHERE s.id = ANY(:ids)
-            GROUP BY s.id, ev.overall_score, ev.evaluated_at, ev.competency_scores
+            GROUP BY s.id, ev.overall_score, ev.evaluated_at, ev.competency_scores, ej.status
             """
         ),
         {"ids": session_ids},
@@ -654,6 +674,7 @@ async def _session_summaries(db: AsyncSession, session_ids: list[str]) -> dict[s
         str(row["session_id"]): {
             "overallScore": float(row["overall_score"]) if row["overall_score"] is not None else None,
             "evaluatedAt": row["evaluated_at"].isoformat() if row["evaluated_at"] else None,
+            "evaluationStatus": _evaluation_status_label(row),
             "competencyScores": _competency_summary(row.get("competency_scores")),
             "totalTurns": int(row["total_turns"] or 0),
             "answeredTurns": int(row["answered_turns"] or 0),
@@ -735,7 +756,7 @@ async def build_interview_plan(
             duration_ms=round((time.monotonic() - started_at) * 1000),
         )
         await db.rollback()
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=safe_detail(exc)) from exc
     except Exception as exc:
         trace_event(
             "interviewer",
@@ -822,7 +843,7 @@ async def select_interview_questions(
             duration_ms=round((time.monotonic() - started_at) * 1000),
         )
         await db.rollback()
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=safe_detail(exc)) from exc
     except Exception as exc:
         trace_event(
             "interviewer",
@@ -950,7 +971,7 @@ async def answer_interview_turn(
             duration_ms=round((time.monotonic() - started_at) * 1000),
         )
         await db.rollback()
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=safe_detail(exc)) from exc
     except TurnStateError as exc:
         trace_event(
             "interviewer",
@@ -1101,8 +1122,30 @@ async def send_chat(
     await interview_rate_limiter.check(user["sub"], "respond")
     session = await _owned_session(db, user["sub"], session_id)
     _require_runtime_mode(session, mode="text", experience_type="interview_chat")
+    message_id = payload.client_message_id or str(uuid4())
+
+    async def mark_failed_message() -> None:
+        """Make a persisted unanswered message immediately recoverable after a failed request."""
+        try:
+            await db.rollback()
+            await db.execute(
+                text(
+                    """
+                    UPDATE interview_chat_messages
+                    SET metadata = jsonb_set(
+                        COALESCE(metadata, '{}'::jsonb),
+                        '{processingStatus}', '"FAILED"'::jsonb, true
+                    )
+                    WHERE session_id = :sid AND client_message_id = :cid AND role = 'user'
+                    """
+                ),
+                {"sid": session_id, "cid": message_id},
+            )
+            await db.commit()
+        except Exception:
+            await db.rollback()
+
     try:
-        message_id = payload.client_message_id or str(uuid4())
         result = await run_interview_command(
             session_id=session_id, command="respond",
             operations=database_operations(db=db, user=user, session_row=session),
@@ -1132,7 +1175,9 @@ async def send_chat(
             duration_ms=round((time.monotonic() - started_at) * 1000),
         )
         await db.rollback()
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if str(exc) != "EVENT_ID_PAYLOAD_MISMATCH":
+            await mark_failed_message()
+        raise HTTPException(status_code=422, detail=safe_detail(exc)) from exc
     except ChatRuntimeError as exc:
         trace_event(
             "interviewer",
@@ -1144,6 +1189,8 @@ async def send_chat(
             duration_ms=round((time.monotonic() - started_at) * 1000),
         )
         await db.rollback()
+        if not str(exc).startswith("IN_PROGRESS:"):
+            await mark_failed_message()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         trace_event(
@@ -1155,7 +1202,11 @@ async def send_chat(
             error_message=str(exc),
             duration_ms=round((time.monotonic() - started_at) * 1000),
         )
-        raise
+        await mark_failed_message()
+        raise HTTPException(
+            status_code=502,
+            detail="INTERVIEW_TURN_FAILED: Người phỏng vấn gặp lỗi khi tạo phản hồi. Vui lòng gửi lại câu trả lời trước.",
+        ) from exc
 
 
 @router.post("/sessions/{session_id}/video/message")
@@ -1182,7 +1233,7 @@ async def send_video_transcript(
         )
     except ValueError as exc:
         await db.rollback()
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=safe_detail(exc)) from exc
     except ChatRuntimeError as exc:
         await db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1208,30 +1259,19 @@ async def chat_presence(
     if str(session.get("status") or "").upper() != "OPEN":
         return {"open": False, "awaySince": None, "graceMinutes": CANDIDATE_LEFT_GRACE_MINUTES}
     if payload.state == "left":
-        await db.execute(
-            text(
-                "UPDATE interview_sessions SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), "
-                "'{candidate_left_at}', to_jsonb(now()::text)) "
-                "WHERE id = :sid AND status = 'OPEN' AND metadata->>'candidate_left_at' IS NULL"
-            ),
-            {"sid": session_id},
-        )
+        await candidate_left(db, session_id)
         await db.commit()
         return {"open": True, "awaySince": None, "graceMinutes": CANDIDATE_LEFT_GRACE_MINUTES}
-    away = (
-        await db.execute(
-            text(
-                "UPDATE interview_sessions s "
-                "SET metadata = (COALESCE(s.metadata, '{}'::jsonb) - 'candidate_left_at') "
-                "|| jsonb_build_object('candidate_seen_at', now()::text) "
-                "FROM interview_sessions old WHERE s.id = :sid AND old.id = s.id AND s.status = 'OPEN' "
-                "RETURNING old.metadata->>'candidate_left_at' AS left_at"
-            ),
-            {"sid": session_id},
-        )
-    ).scalar_one_or_none()
+    # Back in the room: the clock, stopped while they were away, resumes
+    # (session/candidate_presence.py moves started_at by the time away).
+    returned = await candidate_returned(db, session_id, heartbeat=True) or {}
     await db.commit()
-    return {"open": True, "awaySince": away, "graceMinutes": CANDIDATE_LEFT_GRACE_MINUTES}
+    return {
+        "open": True,
+        "awaySince": returned.get("left_at"),
+        "pausedSeconds": int(returned.get("paused_seconds") or 0),
+        "graceMinutes": CANDIDATE_LEFT_GRACE_MINUTES,
+    }
 
 
 @router.post("/sessions/{session_id}/chat/complete")
@@ -1284,25 +1324,72 @@ async def complete_chat(
 
 
 # INTERVIA is a practice tool: a hire/reject label must never reach the
-# candidate (contract §1.2.1, SF-04). The decision stays stored for internal
-# analysis but is stripped at the candidate-facing boundary.
-_HIRING_VERDICT_KEYS = frozenset({"decision_recommendation", "decisionRecommendation", "recommendation"})
+# candidate (contract §1.2.1, SF-04), and neither must the recruiter's
+# summary ("rủi ro nếu tuyển", grading.py). Both stay stored for internal
+# analysis and the admin report but are stripped at the candidate boundary.
+# red_flags / next_round_topics remain: the candidate page shows them as coaching.
+_RECRUITER_ONLY_KEYS = frozenset(
+    {"decision_recommendation", "decisionRecommendation", "recommendation", "recruiter_summary", "recruiterSummary"}
+)
 
 
 def _candidate_evaluation_view(eval_data: dict) -> dict:
-    return {key: value for key, value in eval_data.items() if key not in _HIRING_VERDICT_KEYS}
+    return {key: value for key, value in eval_data.items() if key not in _RECRUITER_ONLY_KEYS}
 
 
-@router.post("/sessions/{session_id}/evaluate")
-async def evaluate_session_endpoint(
+@router.get("/sessions/{session_id}/evaluation/status")
+async def get_evaluation_status_endpoint(
     session_id: str,
     user: dict = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    """Where grading stands for the report page to wait on (jobs/evaluation_job.py).
+
+    ``status``: NONE | PENDING | GRADED | FAILED | NOT_GRADABLE. Nothing
+    operational (the last error) is exposed to the candidate.
+    """
+    session = await _owned_session(db, user["sub"], session_id)
+    payload = await evaluation_status(db, str(session["id"]))
+    payload["sessionStatus"] = session.get("status")
+    return payload
+
+
+@router.post("/sessions/{session_id}/evaluate", response_model=None)
+async def evaluate_session_endpoint(
+    session_id: str,
+    inline: bool = False,
+    user: dict = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict | JSONResponse:
+    """Ask for the report.
+
+    A report that exists is returned. Otherwise grading is queued on the
+    worker and **202** carries the job status for the page to poll; the bell
+    rings when it is done. Only when the broker refuses the job (or the caller
+    asks for ``inline``, the page's "grade now" after a long wait) is the
+    report graded inside this request, as before.
+    """
     started_at = time.monotonic()
     trace_event("interviewer", "evaluation_endpoint_requested", session_id=session_id)
     await interview_rate_limiter.check(user["sub"], "evaluate")
     session = await _owned_session(db, user["sub"], session_id)
+    if not inline and str(session.get("status") or "").upper() == "CLOSED":
+        existing = await get_session_evaluation(db=db, session_id=session["id"])
+        if existing:
+            existing = await attach_vision_assessment(db, str(session["id"]), existing)
+            return _candidate_evaluation_view(existing)
+        scheduled = await schedule_evaluation(db, str(session["id"]), reason="requested", manual=True)
+        if scheduled.get("dispatched") or scheduled.get("status") in ("NOT_GRADABLE", "PENDING"):
+            payload = await evaluation_status(db, str(session["id"]))
+            payload["sessionStatus"] = session.get("status")
+            trace_event(
+                "interviewer", "evaluation_endpoint_queued", session_id=session_id,
+                status=payload.get("status"), dispatched=bool(scheduled.get("dispatched")),
+                duration_ms=round((time.monotonic() - started_at) * 1000),
+            )
+            return JSONResponse(status_code=202, content=payload)
+        # The broker refused: grade inline so the button still works (the
+        # QUEUED row is claimed by this run like any other).
     try:
         eval_data = await run_interview_command(
             session_id=session_id, command="score",
@@ -1371,6 +1458,7 @@ async def get_session_evaluation_endpoint(
     eval_data = await get_session_evaluation(db=db, session_id=session["id"])
     if not eval_data:
         raise HTTPException(status_code=404, detail="Phiên phỏng vấn chưa có kết quả đánh giá.")
+    eval_data = await attach_vision_assessment(db, str(session["id"]), eval_data)
     return _candidate_evaluation_view(eval_data)
 
 

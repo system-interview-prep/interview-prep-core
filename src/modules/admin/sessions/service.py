@@ -18,10 +18,13 @@ def _initials(name: str | None, email: str) -> str:
 
 
 async def list_sessions(
-    db: AsyncSession, *, mode: str, search: str | None, report: str, limit: int, offset: int
+    db: AsyncSession, *, mode: str, search: str | None, report: str, limit: int, offset: int,
+    start_date: datetime | None = None, end_date: datetime | None = None,
+    job_profile_id: str | None = None,
 ) -> dict[str, Any]:
     rows, summary = await load_sessions(
-        db, mode=mode, search=search, report=report, limit=limit, offset=offset
+        db, mode=mode, search=search, report=report, limit=limit, offset=offset,
+        start_date=start_date, end_date=end_date, job_profile_id=job_profile_id,
     )
     sessions = []
     for row in rows:

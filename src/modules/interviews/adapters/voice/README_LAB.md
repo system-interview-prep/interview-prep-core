@@ -65,11 +65,38 @@ VIENEU_TTS_TIMEOUT_SECONDS=180
 VOICE_RUNTIME_API_BASE_URL=http://127.0.0.1:5000
 VOICE_AGENT_DNS_PRIMARY=1.1.1.1
 VOICE_AGENT_DNS_SECONDARY=8.8.8.8
+# Answer window (realtime/endpointing.py). The nominal waits are 1.8 s (2.2 s
+# for a short buffer); VOICE_ANSWER_COMMIT_ANCHOR says which clock they count
+# from: `transcript` (default: from the final transcript) or `speech_end`
+# (from VAD end of speech, so STT latency is not waited for twice). Keep
+# `transcript` until the human-speaker benchmark has labelled false cuts.
+VOICE_ANSWER_COMMIT_SILENCE=1.8
+VOICE_ANSWER_SHORT_COMMIT_SILENCE=2.2
+VOICE_ANSWER_COMMIT_ANCHOR=transcript
+# The mid-answer "mình đang nghe" nudge; 0 for the filler-off arm of the audit.
+VOICE_ANSWER_PAUSE_NUDGE_ENABLED=1
+# Hard provider-call caps, charged before each request leaves (ai/budget.py).
+INTERVIEW_TURN_CALL_BUDGET=6
+INTERVIEW_PREVIEW_CALL_BUDGET=2
+INTERVIEW_SESSION_CALL_BUDGET=120
+# Context-aware streaming backchanneling (the Talker, INTERVIEW_TALKER_MODEL).
+INTERVIEW_BACKCHANNEL_ENABLED=0
+INTERVIEW_BACKCHANNEL_CALLS_PER_TURN=3
+INTERVIEW_BACKCHANNEL_MIN_GAP_SECONDS=4.0
+INTERVIEW_BACKCHANNEL_MAX_WORDS=14
 ```
+
+Internal worker → API endpoints under `/ai/voice-lab/livekit/runtime/`:
+`start`, `message` (the canonical turn), `preview` (speculation: provider
+calls, under the preview budget), `prefetch` (deterministic warm-up while the
+candidate speaks: candidate memory, interviewer playbook; **zero** call
+budget), `backchannel` (the Talker's streamed, guarded conversational
+acknowledgment for the answer in progress; one call, NDJSON units), `events`,
+`left`.
 
 When the LiveKit worker runs in a separate container or service, set `VOICE_RUNTIME_API_BASE_URL` to an address it can use, such as `http://backend:5000`. The interview voice path does not require an OpenAI LLM in the LiveKit worker. `OPENAI_API_KEY` is still used by the separate `/transcribe`, `/speak`, and Realtime configuration endpoints.
 
-Install the optional LiveKit dependencies with `python -m pip install -e ".[voice-realtime]"`. The API starts the worker when `LIVEKIT_AGENT_AUTOSTART=true`; to run it separately, use `python -m src.modules.interviews.adapters.voice.runtime.livekit_agent dev`.
+Install the optional LiveKit dependencies with `python -m pip install -e ".[voice-realtime]"`. The API starts the worker when `LIVEKIT_AGENT_AUTOSTART=true`; to run it separately, use `python -m src.modules.interviews.realtime.runtime dev`.
 
 ## Production resilience
 

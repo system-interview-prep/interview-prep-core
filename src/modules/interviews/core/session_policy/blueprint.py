@@ -16,7 +16,7 @@ thể tạo thêm loại mới. Các phiên demo bỏ qua bản thiết kế
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -39,6 +39,10 @@ class WarmUpPolicy(_Policy):
     """
     soft_answer_seconds: int = Field(120, alias="softAnswerSeconds", ge=30, le=600)
     hard_answer_seconds: int = Field(180, alias="hardAnswerSeconds", ge=30, le=900)
+    # Số lần tối đa người phỏng vấn mời ứng viên bổ sung phần giới thiệu; sau
+    # đó chuyển sang câu hỏi kế tiếp dù phần giới thiệu còn thiếu ý. Phiên
+    # e52c0757 (26/11) kẹt 12 lần ở "lý do quan tâm vị trí" vì không có giới hạn.
+    max_follow_ups: int = Field(2, alias="maxFollowUps", ge=0, le=5)
 
 
 class ValidatePolicy(_Policy):
@@ -118,6 +122,25 @@ class PacingPolicy(_Policy):
     behind_schedule_ratio: float = Field(0.8, alias="behindScheduleRatio", gt=0, le=1)
 
 
+class InterviewContractPolicy(_Policy):
+    """Admin-authored intent and coverage contract for the interview agent."""
+
+    objective: str = Field(
+        "Đánh giá năng lực theo kế hoạch câu hỏi đã khóa.",
+        min_length=1,
+        max_length=500,
+    )
+    coverage_target: Literal["all_frozen_questions", "job_must_haves"] = Field(
+        "all_frozen_questions", alias="coverageTarget"
+    )
+    require_behavioral_when_enabled: bool = Field(True, alias="requireBehavioralWhenEnabled")
+    # Follow-ups per question. 3bf4591 (25/11) made the runtime ignore it; the
+    # model then never stopped by itself (sessions 2678ce7b: 9 follow-ups,
+    # 61b17de5: 4 asking for "nhiệm vụ cụ thể" again). Enforced again; a
+    # stored blueprint without it gets the default.
+    max_probes_per_question: int | None = Field(2, alias="maxProbesPerQuestion", ge=0, le=3)
+
+
 class InterviewBlueprint(_Policy):
     """Bản thiết kế phỏng vấn: chính sách giai đoạn do chuyên gia cấu hình và lập phiên bản.
     """
@@ -128,6 +151,11 @@ class InterviewBlueprint(_Policy):
     behavioral: BehavioralPolicy = Field(default_factory=BehavioralPolicy)
     closing: ClosingPolicy = Field(default_factory=ClosingPolicy)
     pacing: PacingPolicy = Field(default_factory=PacingPolicy)
+    contract: InterviewContractPolicy = Field(default_factory=InterviewContractPolicy)
+
+    @property
+    def behavioral_required(self) -> bool:
+        return bool(self.behavioral.enabled and self.contract.require_behavioral_when_enabled)
 
     @model_validator(mode="after")
     def _consistent(self) -> InterviewBlueprint:

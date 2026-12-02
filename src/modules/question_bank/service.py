@@ -32,6 +32,18 @@ from src.modules.question_bank.schemas import (
     ReviewRequest,
     UpdateQuestionDraftRequest,
 )
+from src.modules.question_bank.trust import (
+    APPROVAL_AI,
+    APPROVAL_EXPERT_IMPORT,
+    APPROVAL_EXPERT_PUBLISH,
+    APPROVAL_PEER,
+    PROVENANCE_AI_GENERATED,
+    PROVENANCE_EXPERT_AUTHORED,
+    SYSTEM_ACTOR_PREFIX,
+    VERIFICATION_REVIEW_TYPE,
+    clean_checklist,
+    unconfirmed_items,
+)
 
 # Career codes are taxonomy specializations, which the taxonomy seed stores as
 # kind `competency`; no `job_role` concepts exist. TARGET_ROLE must accept both
@@ -69,7 +81,13 @@ class QuestionBankService:
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
 
-    async def create_draft(self, payload: CreateQuestionDraftRequest, author_id: str) -> InterviewQuestionVersion:
+    async def create_draft(
+        self,
+        payload: CreateQuestionDraftRequest,
+        author_id: str,
+        *,
+        provenance: str = PROVENANCE_EXPERT_AUTHORED,
+    ) -> InterviewQuestionVersion:
         if payload.hard_answer_seconds < payload.soft_answer_seconds:
             raise HTTPException(422, "hardAnswerSeconds must be >= softAnswerSeconds.")
         await self._validate_taxonomy_mappings(payload.taxonomy_version, payload.taxonomy_mappings)
@@ -85,7 +103,7 @@ class QuestionBankService:
             thinking_seconds=payload.thinking_seconds, soft_answer_seconds=payload.soft_answer_seconds,
             hard_answer_seconds=payload.hard_answer_seconds, context_policy=payload.context_policy,
             personalization_policy=payload.personalization_policy, canonical_snapshot={}, created_by=author_id,
-            change_summary=payload.change_summary,
+            change_summary=payload.change_summary, source_refs=payload.source_refs, provenance=provenance,
         )
         self.db.add_all([question, version])
         self.db.add_all(QuestionVersionTaxonomyConcept(
@@ -126,7 +144,9 @@ class QuestionBankService:
             soft_answer_seconds=source.soft_answer_seconds, hard_answer_seconds=source.hard_answer_seconds,
             context_policy=source.context_policy, personalization_policy=source.personalization_policy,
             canonical_snapshot=source.canonical_snapshot or {}, created_by=author_id,
-            change_summary=f"Revision of {source.version}",
+            change_summary=f"Revision of {source.version}", source_refs=list(source.source_refs or []),
+            # The expert now owns the wording, whatever the source version came from.
+            provenance=PROVENANCE_EXPERT_AUTHORED,
         )
         self.db.add(version)
         await self.db.flush()
@@ -289,38 +309,163 @@ class QuestionBankService:
             raise HTTPException(403, "Author cannot review their own version.")
         if version.status not in {"IN_REVIEW", "PILOT_READY"}:
             raise HTTPException(409, "Only versions in review accept reviews.")
+        if payload.decision == "APPROVE":
+            self._require_checklist(payload.checklist)
+        elif payload.decision in {"REQUEST_CHANGES", "REJECT"} and not (payload.comment or "").strip():
+            raise HTTPException(422, "A reason is required to request changes or reject.")
         review = QuestionReview(question_version_id=version.id, reviewer_id=reviewer_id,
             review_type=payload.review_type, decision=payload.decision, scores=payload.scores,
-            checklist=payload.checklist, findings=payload.findings, comment=payload.comment)
+            checklist=clean_checklist(payload.checklist), findings=payload.findings,
+            comment=payload.comment)
         version.status = {"REQUEST_CHANGES": "NEEDS_REVISION", "REJECT": "REJECTED", "QUARANTINE": "QUARANTINED_LICENSE"}.get(payload.decision, version.status)
         self.db.add(review)
         await self.db.flush()
         return review
 
-    async def approve(self, version_id: UUID, approver_id: str, policy_version: str) -> InterviewQuestionVersion:
+    async def publish(
+        self, version_id: UUID, expert_id: str, policy_version: str
+    ) -> InterviewQuestionVersion:
+        """The expert puts their own draft into the active bank (plan phase 2).
+
+        Runs the full publishable contract, records an ``EXPERT_PUBLISH``
+        approval and activates the version in the caller's transaction. A
+        system actor (the generator) cannot publish: its drafts wait for an
+        expert.
+        """
+        version = await self._version_or_404(version_id)
+        if version.created_by != expert_id or version.status not in _EDITABLE_STATUSES:
+            raise HTTPException(403, "Only the draft author can publish an editable version.")
+        if version.provenance == PROVENANCE_AI_GENERATED or str(expert_id).startswith(SYSTEM_ACTOR_PREFIX):
+            raise HTTPException(403, "AI proposals wait for an expert approval.")
+        await self._validate_publishable_contract(version)
+        await self._activate(
+            version, approver_id=expert_id, policy_version=policy_version, kind=APPROVAL_EXPERT_PUBLISH
+        )
+        return version
+
+    async def approve(
+        self,
+        version_id: UUID,
+        approver_id: str,
+        policy_version: str,
+        checklist: dict | None = None,
+        comment: str | None = None,
+    ) -> InterviewQuestionVersion:
+        """An expert approves a version someone else submitted (plan phase 3).
+
+        An AI proposal becomes active with an ``AI_APPROVAL``, a peer's
+        submission with a ``PEER_APPROVAL``. The expert's checklist is kept as a
+        genuine APPROVE review by that expert; no prior review is required.
+        """
         version = await self._version_or_404(version_id)
         if version.created_by == approver_id:
-            raise HTTPException(403, "Author cannot final-approve their own version.")
+            raise HTTPException(403, "Author cannot approve their own version.")
         if version.status not in {"IN_REVIEW", "PILOT_READY"}:
             raise HTTPException(409, "Version is not ready for approval.")
+        self._require_checklist(checklist)
         await self._validate_publishable_contract(version)
-        approved = await self.db.scalar(select(func.count()).select_from(QuestionReview).where(
-            QuestionReview.question_version_id == version.id, QuestionReview.decision == "APPROVE"))
-        if not approved:
-            raise HTTPException(422, "At least one APPROVE review is required.")
+        ai_proposal = version.provenance == PROVENANCE_AI_GENERATED or str(version.created_by).startswith(
+            SYSTEM_ACTOR_PREFIX
+        )
+        self.db.add(QuestionReview(
+            question_version_id=version.id, reviewer_id=approver_id, review_type="CONTENT",
+            decision="APPROVE", checklist=clean_checklist(checklist), comment=comment,
+        ))
+        await self._activate(
+            version, approver_id=approver_id, policy_version=policy_version,
+            kind=APPROVAL_AI if ai_proposal else APPROVAL_PEER,
+        )
+        return version
+
+    async def activate_import(
+        self, version: InterviewQuestionVersion, expert_id: str, policy_version: str
+    ) -> None:
+        """A committed import row that passes the publishable contract goes live (``EXPERT_IMPORT``)."""
+        await self._validate_publishable_contract(version)
+        await self._activate(
+            version, approver_id=expert_id, policy_version=policy_version, kind=APPROVAL_EXPERT_IMPORT
+        )
+
+    async def _activate(
+        self, version: InterviewQuestionVersion, *, approver_id: str, policy_version: str, kind: str
+    ) -> None:
         question = await self.db.get(InterviewQuestion, version.question_id)
         assert question is not None
-        version.status, question.current_approved_version_id = "APPROVED", version.id
+        now = datetime.now(UTC)
+        version.status, version.approved_at = "APPROVED", now
+        question.current_approved_version_id = version.id
         rubric_version_id = await self.db.scalar(
             select(QuestionVersionRubric.rubric_version_id)
             .where(QuestionVersionRubric.question_version_id == version.id)
         )
         rubric_version = await self.db.get(RubricVersion, rubric_version_id)
         if rubric_version is not None and rubric_version.approved_at is None:
-            rubric_version.approved_at = datetime.now(UTC)
-        self.db.add(QuestionApproval(question_version_id=version.id, approver_id=approver_id, approval_policy_version=policy_version))
+            rubric_version.approved_at = now
+        self.db.add(QuestionApproval(
+            question_version_id=version.id, approver_id=approver_id,
+            approval_policy_version=policy_version, approval_kind=kind,
+        ))
         await self.db.flush()
-        return version
+
+    async def retire(self, question_ids: Sequence[UUID]) -> list[str]:
+        """Soft-remove questions from the active bank; history and sessions keep their snapshots."""
+        result = await self.db.execute(
+            text(
+                "UPDATE interview_questions SET retired_at = now() "
+                "WHERE id = ANY(CAST(:ids AS uuid[])) AND retired_at IS NULL RETURNING id"
+            ),
+            {"ids": list(dict.fromkeys(question_ids))},
+        )
+        return [str(row["id"]) for row in result.mappings().all()]
+
+    async def restore(self, question_ids: Sequence[UUID]) -> list[str]:
+        """Put retired questions back (after an admin emergency-disable, or a mistaken retire)."""
+        result = await self.db.execute(
+            text(
+                "UPDATE interview_questions SET retired_at = NULL "
+                "WHERE id = ANY(CAST(:ids AS uuid[])) AND retired_at IS NOT NULL RETURNING id"
+            ),
+            {"ids": list(dict.fromkeys(question_ids))},
+        )
+        return [str(row["id"]) for row in result.mappings().all()]
+
+    @staticmethod
+    def _require_checklist(checklist: dict | None) -> None:
+        missing = unconfirmed_items(checklist)
+        if missing:
+            raise HTTPException(422, f"Review checklist not confirmed: {', '.join(missing)}.")
+
+    async def verify(
+        self, version_id: UUID, reviewer_id: str, comment: str | None = None, checklist: dict | None = None
+    ) -> QuestionReview:
+        """A person confirms an already-approved version nobody reviewed (``trust.py``, tier 1 -> 2).
+
+        The seeded bank is approved by a system actor, and ``record_review``
+        only takes versions still in review, so this is the one way a person
+        can vouch for such a question without starting a new revision.
+        """
+        version = await self._version_or_404(version_id)
+        if version.created_by == reviewer_id:
+            raise HTTPException(403, "Author cannot verify their own version.")
+        if version.status not in {"APPROVED", "CALIBRATED"}:
+            raise HTTPException(409, "Only approved versions can be verified.")
+        self._require_checklist(checklist)
+        question = await self.db.get(InterviewQuestion, version.question_id)
+        if question is None or question.retired_at is not None:
+            raise HTTPException(409, "A retired question cannot be verified.")
+        if question.current_approved_version_id != version.id:
+            raise HTTPException(409, "Only the current approved version can be verified.")
+        reviewed = await self.db.scalar(select(func.count()).select_from(QuestionReview).where(
+            QuestionReview.question_version_id == version.id, QuestionReview.decision == "APPROVE",
+            func.left(QuestionReview.reviewer_id, len(SYSTEM_ACTOR_PREFIX)) != SYSTEM_ACTOR_PREFIX))
+        if reviewed:
+            raise HTTPException(409, "This version was already reviewed by a person.")
+        review = QuestionReview(question_version_id=version.id, reviewer_id=reviewer_id,
+            review_type=VERIFICATION_REVIEW_TYPE, decision="APPROVE", comment=comment,
+            checklist=clean_checklist(checklist))
+        self.db.add(review)
+        await self.db.flush()
+        return review
 
     async def _version_or_404(self, version_id: UUID) -> InterviewQuestionVersion:
         version = await self.db.get(InterviewQuestionVersion, version_id)

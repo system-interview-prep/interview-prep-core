@@ -379,6 +379,84 @@ SKILL_CATALOG: dict[str, SkillEntry] = {
     "skill-excel": SkillEntry("Microsoft Excel", ("excel", "ms excel", "microsoft excel"), roles=(DATA,)),
     "skill-ms-office": SkillEntry("Microsoft Office", ("ms office", "microsoft office")),
     "skill-autocad": SkillEntry("AutoCAD", ("autocad",)),
+    # Skills added so every Question Bank topic has a skill of its own. They signal
+    # no role: a role comes from the question's own mapping, and adding them to a
+    # role's skill set would shift career classification of existing JDs and CVs.
+    # Architecture and backend concepts
+    "skill-software-architecture": SkillEntry(
+        "Software Architecture", ("software architecture", "system design", "kiến trúc phần mềm")
+    ),
+    "skill-distributed-systems": SkillEntry(
+        "Distributed Systems",
+        ("distributed systems", "distributed system", "cap theorem", "hệ thống phân tán"),
+    ),
+    "skill-domain-driven-design": SkillEntry(
+        "Domain-Driven Design", ("domain-driven design", "domain driven design", "ddd")
+    ),
+    "skill-caching": SkillEntry("Caching", ("caching",)),
+    "skill-concurrency": SkillEntry(
+        "Concurrency", ("concurrency", "multithreading", "multi-threading", "đa luồng")
+    ),
+    "skill-nosql": SkillEntry("NoSQL", ("nosql",)),
+    "skill-cosmos-db": SkillEntry("Azure Cosmos DB", ("cosmos db", "cosmosdb"), ("skill-azure",)),
+    "skill-reactive-programming": SkillEntry(
+        "Reactive Programming", ("reactive programming", "rxjava", "rxjs", "reactive streams")
+    ),
+    "skill-websocket": SkillEntry("WebSocket", ("websocket", "websockets", "web socket"), ("skill-http",)),
+    "skill-scala": SkillEntry("Scala", ("scala",)),
+    "skill-operating-systems": SkillEntry(
+        "Operating Systems", ("operating systems", "operating system", "hệ điều hành")
+    ),
+    "skill-programming-fundamentals": SkillEntry(
+        "Programming Fundamentals", ("programming fundamentals", "lập trình căn bản", "lập trình cơ bản")
+    ),
+    "skill-cloud-computing": SkillEntry("Cloud Computing", ("cloud computing", "điện toán đám mây")),
+    "skill-load-balancing": SkillEntry("Load Balancing", ("load balancing", "load balancer")),
+    "skill-site-reliability": SkillEntry(
+        "Site Reliability Engineering", ("site reliability", "sre", "high availability")
+    ),
+    # Frontend and mobile
+    "skill-jquery": SkillEntry("jQuery", ("jquery",), ("skill-javascript",)),
+    "skill-redux": SkillEntry("Redux", ("redux",), ("skill-react",)),
+    "skill-pwa": SkillEntry("Progressive Web Apps", ("pwa", "progressive web app", "progressive web apps")),
+    "skill-ux-design": SkillEntry(
+        "UX Design", ("ux design", "user experience design", "ux research", "thiết kế trải nghiệm người dùng")
+    ),
+    "skill-ionic": SkillEntry("Ionic", ("ionic",)),
+    "skill-xamarin": SkillEntry("Xamarin", ("xamarin",)),
+    "skill-objective-c": SkillEntry("Objective-C", ("objective-c", "objc"), ("skill-ios",)),
+    # Security and process
+    "skill-cryptography": SkillEntry("Cryptography", ("cryptography", "mật mã học")),
+    "skill-agile-scrum": SkillEntry(
+        "Agile & Scrum", ("scrum", "agile methodology", "agile methodologies", "agile/scrum", "scrum master")
+    ),
+    # Data science and machine learning
+    "skill-statistics": SkillEntry(
+        "Statistics", ("statistics", "statistical analysis", "probability", "thống kê", "xác suất thống kê")
+    ),
+    "skill-linear-algebra": SkillEntry("Linear Algebra", ("linear algebra", "đại số tuyến tính")),
+    "skill-time-series": SkillEntry(
+        "Time Series Analysis", ("time series", "time-series", "chuỗi thời gian"), ("skill-machine-learning",)
+    ),
+    "skill-data-mining": SkillEntry("Data Mining", ("data mining", "khai phá dữ liệu")),
+    "skill-reinforcement-learning": SkillEntry(
+        "Reinforcement Learning",
+        ("reinforcement learning", "q-learning", "học tăng cường"),
+        ("skill-machine-learning",),
+    ),
+    "skill-recommender-systems": SkillEntry(
+        "Recommender Systems",
+        ("recommender system", "recommender systems", "recommendation system", "recommendation systems"),
+        ("skill-machine-learning",),
+    ),
+    "skill-mlops": SkillEntry("MLOps", ("mlops", "llmops"), ("skill-machine-learning",)),
+    "skill-keras": SkillEntry("Keras", ("keras",), ("skill-deep-learning",)),
+    "skill-xgboost": SkillEntry("XGBoost", ("xgboost",), ("skill-machine-learning",)),
+    "skill-lightgbm": SkillEntry("LightGBM", ("lightgbm", "light gbm"), ("skill-machine-learning",)),
+    # "R" and "Julia" alone are a letter and a first name: only the unambiguous forms are aliases.
+    "skill-r": SkillEntry("R Programming", ("r language", "rstudio", "tidyverse", "ngôn ngữ r")),
+    "skill-julia": SkillEntry("Julia Language", ("julialang", "julia programming")),
+    "skill-matlab": SkillEntry("MATLAB", ("matlab",)),
 }
 
 # Short or everyday words that are a skill only inside a list ("Python, AI, ML",

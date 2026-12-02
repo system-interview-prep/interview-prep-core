@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 import pytest
 
 from src.modules.interviews.core.contracts.interview import CandidateTurnInput, InterviewStage, TurnAction
-from src.modules.interviews.core.conversation.turn_engine import InterviewCoreEngine
+from src.modules.interviews.agents.interviewer.engine import InterviewCoreEngine
 
 
 class InsufficientAnswerLLM:
@@ -131,7 +131,11 @@ async def test_insufficient_answer_after_first_probe_gets_one_more_followup() ->
 
 
 @pytest.mark.asyncio
-async def test_after_probe_budget_exhaustion_transition_closes_topic_and_names_answer() -> None:
+async def test_after_the_follow_up_budget_the_interview_moves_on() -> None:
+    """Restored after sessions 2678ce7b and 61b17de5 (26/11): 3bf4591 had turned
+    this into "probes continue after two follow-ups", and the model then never
+    stopped. Two follow-ups (the blueprint's maxProbesPerQuestion) and the
+    question moves on, even with the answer still thin."""
     engine = TransitionCapturingEngine(llm_client=InsufficientAnswerLLM())
     candidate_answer = "Dự án HamTech ạ."
 
@@ -141,10 +145,8 @@ async def test_after_probe_budget_exhaustion_transition_closes_topic_and_names_a
     )
 
     assert result.action == TurnAction.NEXT_QUESTION
-    assert "Được rồi, mình ghi nhận HamTech" in result.message_text
-    assert "Bạn thiết kế API" in result.message_text
-    assert engine.transition_call["close_previous_thread"] is True
-    assert engine.transition_call["candidate_answer"] == candidate_answer
+    assert result.metadata["turn_in_question"] == 0
+    assert "trực tiếp làm phần nào" not in result.message_text
 
 
 @pytest.mark.asyncio
@@ -234,49 +236,21 @@ async def test_warmup_continuation_uses_accumulated_intro_context() -> None:
 
 
 @pytest.mark.asyncio
-async def test_completed_warmup_announces_topic_without_asking_or_summarizing() -> None:
+async def test_completed_warmup_asks_the_next_stage_question_immediately() -> None:
     llm = WarmupCompleteLLM()
     engine = InterviewCoreEngine(llm_client=llm)
-    next_prompt = "Trong dự án HamTech, bạn trực tiếp phụ trách phần nào?"
+    next_prompt = "What did you own in your last project?"
     result = await engine.handle_turn(
-        CandidateTurnInput(
-            session_id="session-1",
-            turn_index=0,
-            text_content=(
-                "Dạ em là sinh viên năm cuối ngành Kỹ thuật phần mềm tại IUH và em đang tìm cơ hội "
-                "Full Stack Developer. Em thích thiết kế giao diện, đồng thời cũng quan tâm đến logic "
-                "backend và cách các luồng dữ liệu được xử lý trong ứng dụng."
-            ),
-        ),
-        {
-            "current_stage": InterviewStage.WARM_UP.value,
-            "started_at": datetime.now(timezone.utc),
-            "target_duration_minutes": 25,
-            "questions_pool": {
-                "VALIDATE": [
-                    {
-                        "question_id": "project-question-1",
-                        "competency": "Xác thực CV & Dự án",
-                        "stage": "VALIDATE",
-                        "main_prompt": next_prompt,
-                    }
-                ]
-            },
-            "current_question_context": {
-                "question_id": "warmup-intro",
-                "competency": "Giới thiệu & Khởi động",
-                "main_prompt": "Giới thiệu ngắn về bản thân và lý do quan tâm vị trí này?",
-            },
-        },
+        CandidateTurnInput(session_id="session-1", turn_index=0, text_content=_FULL_INTRO),
+        _warmup_state(next_prompt),
     )
 
     assert result.action == TurnAction.NEXT_QUESTION
-    assert result.metadata["awaiting_candidate_ack"] is True
-    assert result.message_text == "Ok, mình hiểu rồi. Tiếp theo mình hỏi bạn về dự án HamTech nhé."
-    assert "?" not in result.message_text
-    assert next_prompt not in result.message_text
-    assert "năm cuối" not in result.message_text
-    assert "Không tóm tắt" in llm.transition_prompt
+    assert result.current_stage == InterviewStage.VALIDATE
+    assert result.message_text == next_prompt
+    assert "awaiting_candidate_ack" not in result.metadata
+    assert llm.transition_prompt == ""
+
 
 
 class LeakyTransitionLLM(WarmupCompleteLLM):
@@ -317,52 +291,20 @@ _FULL_INTRO = (
 
 
 @pytest.mark.asyncio
-async def test_transition_prompt_never_carries_the_internal_label() -> None:
-    llm = WarmupCompleteLLM()
+async def test_warmup_does_not_wait_for_transition_ack() -> None:
+    llm = LeakyTransitionLLM()
     engine = InterviewCoreEngine(llm_client=llm)
+    next_prompt = "What did you own in your last project?"
 
     result = await engine.handle_turn(
         CandidateTurnInput(session_id="session-1", turn_index=0, text_content=_FULL_INTRO),
-        _warmup_state("Trong dự án HamTech, bạn trực tiếp phụ trách phần nào?", {"project_name": "HamTech"}),
+        _warmup_state(next_prompt, {"project_name": "HamTech"}),
     )
 
-    # Nhãn taxonomy và tên stage không bao giờ đi vào prompt, nên model không có
-    # gì để đọc lại cho ứng viên nghe.
-    assert "Xác thực CV" not in llm.transition_prompt
-    assert "VALIDATE" not in llm.transition_prompt
-    # Chủ đề đưa cho model là tên dự án của chính ứng viên.
-    assert "dự án HamTech" in llm.transition_prompt
-    assert result.metadata["transition_topic"] == "dự án HamTech"
+    assert result.message_text == next_prompt
+    assert "awaiting_candidate_ack" not in result.metadata
+    assert llm.transition_prompt == ""
 
-
-@pytest.mark.asyncio
-async def test_transition_that_leaks_the_plan_is_replaced_not_spoken() -> None:
-    engine = InterviewCoreEngine(llm_client=LeakyTransitionLLM())
-
-    result = await engine.handle_turn(
-        CandidateTurnInput(session_id="session-1", turn_index=0, text_content=_FULL_INTRO),
-        _warmup_state("Trong dự án HamTech, bạn trực tiếp phụ trách phần nào?", {"project_name": "HamTech"}),
-    )
-
-    assert result.action == TurnAction.NEXT_QUESTION
-    assert result.metadata["awaiting_candidate_ack"] is True
-    assert "Xác thực CV" not in result.message_text
-    assert "xác nhận" not in result.message_text.lower()
-    assert "dự án HamTech" in result.message_text
-
-
-@pytest.mark.asyncio
-async def test_transition_without_a_sayable_topic_stays_generic() -> None:
-    engine = InterviewCoreEngine(llm_client=LeakyTransitionLLM())
-
-    # Không có tên dự án: chủ đề nói ra là lời chung của khái niệm cv-validation.
-    result = await engine.handle_turn(
-        CandidateTurnInput(session_id="session-1", turn_index=0, text_content=_FULL_INTRO),
-        _warmup_state("Bạn trực tiếp phụ trách phần nào trong dự án gần nhất?"),
-    )
-
-    assert "Xác thực CV" not in result.message_text
-    assert "dự án trong CV của bạn" in result.message_text
 
 
 class WarmupReceiptLLM(WarmupGreetingLLM):
@@ -393,19 +335,19 @@ async def test_warmup_followup_opens_with_a_short_receipt() -> None:
     )
 
     assert result.action == TurnAction.CLARIFY
-    # Một lượt nói liền mạch, không tách đoạn như câu ghi nhận giữa buổi.
-    assert result.message_text == "Ừm, mình hiểu rồi. Bạn đang quan tâm vị trí này vì điều gì vậy?"
+    # ac91bd3 removed scripted speech rewriting: the evaluator's probe_question
+    # is the whole utterance now, and the acknowledgement field is tracking-only,
+    # so code no longer prepends a receipt to it.
+    assert result.message_text == "Bạn đang quan tâm vị trí này vì điều gì vậy?"
     assert "\n" not in result.message_text
-    assert result.metadata["speech_plan"] == [
-        {"act": "ACK", "source": "warmup_receipt"},
-        {"act": "QUESTION", "source": "llm_evaluation"},
-    ]
+    assert result.metadata["speech_plan"] == [{"act": "QUESTION", "source": "llm_evaluation"}]
 
 
 @pytest.mark.asyncio
 async def test_warmup_receipt_that_repeats_the_answer_is_dropped() -> None:
-    # Nhắc lại lời ứng viên ở phần mở đầu nghe như đọc checklist; lượt vẫn chạy,
-    # chỉ còn lại câu hỏi.
+    # Nhắc lại lời ứng viên ở phần mở đầu nghe như đọc checklist. Sau ac91bd3
+    # code không còn ghép câu tiếp nhận nào vào lời thoại, kể cả khi model trả
+    # về acknowledgement lặp lại câu trả lời.
     llm = WarmupReceiptLLM("À, vậy là bạn đang học năm cuối.")
     engine = InterviewCoreEngine(llm_client=llm)
 
@@ -419,4 +361,5 @@ async def test_warmup_receipt_that_repeats_the_answer_is_dropped() -> None:
     )
 
     assert result.message_text == "Bạn đang quan tâm vị trí này vì điều gì vậy?"
-    assert result.metadata["ack_source"] == "warmup_receipt_rejected"
+    # No receipt step runs any more, so there is nothing to reject.
+    assert result.metadata["ack_source"] == "none"

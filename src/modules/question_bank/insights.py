@@ -13,14 +13,15 @@ owns what the bank does with it:
   quiet for 30 days).
 * ``decide`` applies a person's decision:
 
-  | kind                          | ACCEPT does                                         | role            |
-  |-------------------------------|-----------------------------------------------------|-----------------|
-  | REVISE, DIFFICULTY, RUBRIC_GAP| new revision draft by the person, change summary = the finding (DIFFICULTY also sets the band) | author |
-  | VARIANT                       | 2 gated AI drafts for the same skill (IN_REVIEW)    | bank admin      |
-  | RETIRE, DUPLICATE             | retire the question (``retired_at``)                | bank admin      |
+  | kind                          | ACCEPT does                                         |
+  |-------------------------------|-----------------------------------------------------|
+  | REVISE, DIFFICULTY, RUBRIC_GAP| new revision draft by the expert, change summary = the finding (DIFFICULTY also sets the band) |
+  | VARIANT                       | 2 gated AI drafts for the same skill (IN_REVIEW, waiting for an expert) |
+  | RETIRE, DUPLICATE             | retire the question (``retired_at``)                |
 
-  Dismissing needs a reviewer or bank admin. Every new version still goes
-  through review and approval.
+  Every decision is the interview expert's (``can_decide``); an admin may run
+  the analysis and read the findings but never decides one. A revision draft
+  is published by the expert; AI variants wait for an expert approval.
 """
 
 from __future__ import annotations
@@ -57,11 +58,15 @@ def _held(actor: dict[str, Any]) -> set[str]:
 
 
 def can_decide(kind: str, decision: str, roles: set[str]) -> bool:
-    # ADMIN decides everything (reviewer and bank-manager duties since 28/10);
-    # an author may only accept the kinds that become a revision for them.
-    if ADMIN in roles:
-        return True
-    return decision == "ACCEPT" and kind in AUTHOR_KINDS and QUESTION_AUTHOR in roles
+    """Only an expert account decides a finding (plan phase 4).
+
+    Accepting or dismissing changes content (a revision draft, AI variants, a
+    retirement), so the admin override never applies: an admin runs the
+    analysis and reads the findings. ``kind`` and ``decision`` are validated by
+    the caller; every kind is the expert's call.
+    """
+    del kind, decision
+    return QUESTION_AUTHOR in roles and ADMIN not in roles
 
 
 # --------------------------------------------------------------------------- store a run

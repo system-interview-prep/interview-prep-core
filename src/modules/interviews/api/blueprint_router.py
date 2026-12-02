@@ -1,9 +1,11 @@
-"""API for interview types and their versioned blueprints (application/interview_blueprints.py).
+"""API for interview types and their versioned blueprints (blueprint/service.py).
 
-Admin console: interview experts (QUESTION_AUTHOR) list types, create a type
-or a draft, edit and submit their drafts; an admin other than the author
-activates or rejects a version, and lists, hides, orders or makes a type the
-default. Candidates read the listed types when they start a session.
+Interview experts (QUESTION_AUTHOR, never an ADMIN account) own the content:
+they list types, create a type or a draft, edit and submit their drafts, and an
+expert other than the author activates or rejects a version (four-eyes rule).
+An admin only reads, and lists, hides, orders or makes a type the default once
+the expert activated a version of it. Candidates read the listed types when
+they start a session.
 """
 
 from typing import Any
@@ -13,12 +15,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.roles import QUESTION_AUTHOR
-from src.core.security import current_user, require_admin, require_roles
+from src.core.security import current_user, require_admin, require_expert, require_roles
 from src.infrastructure.database import get_db
-from src.modules.interviews.application import interview_blueprints as blueprints
+from src.modules.interviews.blueprint import service as blueprints
 from src.modules.interviews.core.session_policy.blueprint import InterviewBlueprint
 
 router = APIRouter(prefix="/admin/interview-blueprints", tags=["interview-blueprints"])
+_expert = require_expert()
 candidate_router = APIRouter(prefix="/interview-types", tags=["interview-blueprints"])
 
 
@@ -73,7 +76,10 @@ async def list_interview_types(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """The interview types a signed-in candidate may choose."""
-    return await blueprints.candidate_types(db)
+    try:
+        return await blueprints.candidate_types(db)
+    except blueprints.BlueprintError as exc:
+        raise _http(exc) from exc
 
 
 @router.get("")
@@ -106,7 +112,7 @@ async def default_definition(_: dict = Depends(require_roles(QUESTION_AUTHOR))) 
 @router.post("/types", status_code=201)
 async def create_type(
     payload: CreateTypeRequest,
-    user: dict = Depends(require_roles(QUESTION_AUTHOR)),
+    user: dict = Depends(_expert),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """A new interview type, hidden until its first version is activated; returns its draft."""
@@ -153,7 +159,7 @@ async def get_blueprint(
 @router.post("", status_code=201)
 async def create_blueprint(
     payload: CreateBlueprintRequest,
-    user: dict = Depends(require_roles(QUESTION_AUTHOR)),
+    user: dict = Depends(_expert),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """A new draft of a type (from its active version, or from ``basedOnId``)."""
@@ -175,7 +181,7 @@ async def create_blueprint(
 async def update_blueprint(
     version_id: str,
     payload: UpdateBlueprintRequest,
-    user: dict = Depends(require_roles(QUESTION_AUTHOR)),
+    user: dict = Depends(_expert),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     try:
@@ -195,7 +201,7 @@ async def update_blueprint(
 @router.post("/{version_id}/submit")
 async def submit_blueprint(
     version_id: str,
-    user: dict = Depends(require_roles(QUESTION_AUTHOR)),
+    user: dict = Depends(_expert),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     try:
@@ -208,7 +214,7 @@ async def submit_blueprint(
 async def activate_blueprint(
     version_id: str,
     payload: DecisionRequest | None = None,
-    user: dict = Depends(require_admin),
+    user: dict = Depends(_expert),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     try:
@@ -223,7 +229,7 @@ async def activate_blueprint(
 async def reject_blueprint(
     version_id: str,
     payload: DecisionRequest,
-    user: dict = Depends(require_admin),
+    user: dict = Depends(_expert),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     try:

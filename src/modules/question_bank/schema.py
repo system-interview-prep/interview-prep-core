@@ -47,6 +47,14 @@ async def create_question_bank_schema(engine: AsyncEngine) -> None:
                 "ON question_version_taxonomy_concepts (taxonomy_version, concept_id, question_version_id)"
             )
         )
+        # Planner semantic retrieval (migration 0050 declares the same index for
+        # databases that already had the table; a fresh database only gets it here).
+        await connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_question_embeddings_hnsw "
+                "ON question_embeddings USING hnsw (embedding vector_cosine_ops)"
+            )
+        )
         await connection.execute(
             text(
                 "CREATE OR REPLACE VIEW active_question_bank AS "

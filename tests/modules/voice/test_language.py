@@ -1,15 +1,13 @@
 import pytest
 
-from src.modules.interviews.adapters.voice.speech.language import (
+from src.modules.interviews.realtime.speech.language import (
     INTERVIEW_KEYTERMS,
     assemblyai_session_options,
     assemblyai_stream_options,
     normalize_transcript_for_locale,
     speakable_text,
 )
-from src.modules.interviews.core.conversation.turn_engine import (
-    InterviewCoreEngine,
-)
+from src.modules.interviews.agents.interviewer.engine import InterviewCoreEngine
 
 
 class _EnglishDriftLLM:
@@ -202,7 +200,7 @@ async def test_clarification_response_is_no_longer_rejected_by_locale_guard() ->
 
 
 def test_interviewer_speech_reads_numbers_units_and_layout_aloud() -> None:
-    from src.modules.interviews.adapters.voice.speech.language import number_to_vietnamese
+    from src.modules.interviews.realtime.speech.language import number_to_vietnamese
 
     assert [number_to_vietnamese(n) for n in (5, 14, 15, 21, 24, 25, 105, 1005, 2025)] == [
         "năm", "mười bốn", "mười lăm", "hai mươi mốt", "hai mươi tư", "hai mươi lăm",
@@ -234,8 +232,9 @@ def test_notation_heard_in_the_20_10_sessions_is_read_as_words(monkeypatch) -> N
     assert speakable_text("Bạn nói don't repeat yourself.", locale="vi-VN") == (
         "Bạn nói don't repeat yourself."
     )
-    monkeypatch.setenv("INTERVIEWER_SPEECH_V2", "0")
-    assert "(Not Found)" in speakable_text("HTTP 404 (Not Found).", locale="vi-VN")
+    # 1f8f0f5 removed the INTERVIEWER_SPEECH_V2 switch, so the Vietnamese
+    # detail pass always runs: brackets are never spoken aloud.
+    assert "(Not Found)" not in speakable_text("HTTP 404 (Not Found).", locale="vi-VN")
 
 
 def test_pronunciation_file_applies_to_speech_only() -> None:

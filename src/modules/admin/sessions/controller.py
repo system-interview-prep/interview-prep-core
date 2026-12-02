@@ -5,7 +5,8 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.security import require_admin
+from src.core.roles import QUESTION_AUTHOR
+from src.core.security import require_admin, require_roles
 from src.infrastructure.database import get_db
 from src.modules.admin.sessions import room_observer
 from src.modules.admin.sessions.repository import (
@@ -33,6 +34,91 @@ from .schemas import GradePendingRequest, SessionCloseRequest
 router = APIRouter(tags=["admin"])
 
 
+def _expert_pipeline_view(raw: dict) -> dict:
+    """Project the admin pipeline into operational data safe for an interview expert.
+
+    Experts can inspect agent stages, selected question text, timing and error
+    signals. Candidate identity, answer transcripts, model prompt previews and
+    raw event payloads stay in the admin-only view.
+    """
+    session = raw.get("session") or {}
+    safe_turns = []
+    for turn in raw.get("turns") or []:
+        grade = turn.get("grade") or {}
+        safe_turns.append(
+            {
+                key: turn.get(key)
+                for key in (
+                    "turnId", "turnIndex", "status", "stage", "source", "difficulty",
+                    "target", "questionText", "spokenRejected", "answerSeconds", "askedAt", "answerCount",
+                )
+            }
+            | {
+                "grade": {
+                    key: grade.get(key) for key in ("score", "outcome")
+                } if grade else None,
+            }
+        )
+    safe_events = [
+        {
+            key: event.get(key)
+            for key in ("id", "at", "stage", "event", "status", "turnIndex", "durationMs")
+        }
+        for event in raw.get("events") or []
+    ]
+    safe_warnings = [
+        {
+            key: event.get(key)
+            for key in ("id", "at", "stage", "event", "status", "turnIndex", "durationMs")
+        }
+        for event in raw.get("warnings") or []
+    ]
+    ai = raw.get("ai") or {}
+    evaluation = raw.get("evaluation") or {}
+    job = evaluation.get("job") or {}
+    return {
+        "session": {
+            key: session.get(key)
+            for key in ("id", "status", "mode", "startedAt", "endedAt", "durationMinutes", "locale")
+        },
+        "live": raw.get("live"),
+        "liveState": raw.get("liveState"),
+        "timing": raw.get("timing"),
+        "currentTurnIndex": raw.get("currentTurnIndex"),
+        "turnCounts": raw.get("turnCounts") or {},
+        "voice": raw.get("voice"),
+        "stages": [
+            {
+                key: stage.get(key)
+                for key in ("key", "status", "startedAt", "endedAt", "durationMs")
+            }
+            for stage in raw.get("stages") or []
+        ],
+        "questions": {
+            key: (raw.get("questions") or {}).get(key)
+            for key in (
+                "turnsCount", "sources", "fallbackCount", "generatedQuestionCount",
+                "generation", "spoken", "uncoveredTargets",
+            )
+        },
+        "turns": safe_turns,
+        "warnings": safe_warnings,
+        "evaluation": {
+            "job": {
+                key: job.get(key) for key in ("status", "attemptCount", "leaseUntil", "updatedAt")
+            } if job else None,
+            "progress": evaluation.get("progress"),
+        },
+        "ai": {
+            key: ai.get(key)
+            for key in ("total", "errors", "totalMs", "p50Ms", "p95Ms", "inputTokens", "outputTokens", "byPurpose")
+        },
+        "events": safe_events,
+        "eventsTruncated": raw.get("eventsTruncated", False),
+        "generatedAt": raw.get("generatedAt"),
+    }
+
+
 
 
 
@@ -46,11 +132,17 @@ async def list_admin_sessions(
     report: str = Query("all", description="Report filter: all, graded, missing, open"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    start_date: datetime | None = Query(None, alias="start_date"),
+    end_date: datetime | None = Query(None, alias="end_date"),
+    job_profile_id: str | None = Query(None, max_length=36),
     _: dict = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    if start_date and end_date and start_date >= end_date:
+        raise HTTPException(status_code=422, detail="end_date must be later than start_date")
     return await list_sessions_view(
-        db, mode=mode, search=search, report=report, limit=limit, offset=offset
+        db, mode=mode, search=search, report=report, limit=limit, offset=offset,
+        start_date=start_date, end_date=end_date, job_profile_id=job_profile_id,
     )
 
 @router.get("/sessions/live")
@@ -72,6 +164,42 @@ async def get_admin_live_sessions(
         "success": True,
         **await live_interview_sessions(db, group=group, q=q, limit=limit, offset=offset),
     }
+
+
+@router.get("/expert/agent-monitor/sessions/live")
+async def get_expert_live_sessions(
+    _: dict = Depends(require_roles(QUESTION_AUTHOR)),
+    db: AsyncSession = Depends(get_db),
+    group: Literal[
+        "all", "attention", "interviewing", "preparing", "grading", "finished"
+    ] = Query(default="all"),
+    limit: int = Query(default=30, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    """Read-only agent monitor; candidate name/email and search are intentionally omitted."""
+    view = await live_interview_sessions(db, group=group, limit=limit, offset=offset)
+    allowed_fields = (
+        "id", "jobTitle", "mode", "status", "startedAt", "elapsedMs", "budgetMinutes",
+        "turns", "step", "warnings", "errors", "ackFallbacks", "lastEventAt", "group", "attention",
+    )
+    view["sessions"] = [
+        {key: session.get(key) for key in allowed_fields}
+        for session in view.get("sessions", [])
+    ]
+    return {"success": True, **view}
+
+
+@router.get("/expert/agent-monitor/sessions/{session_id}")
+async def get_expert_session_pipeline(
+    session_id: str,
+    _: dict = Depends(require_roles(QUESTION_AUTHOR)),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Read-only agent stages and question quality signals for one interview."""
+    pipeline = await session_pipeline(db, session_id)
+    if pipeline is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {"success": True, **_expert_pipeline_view(pipeline)}
 
 @router.post("/sessions/{session_id}/observe")
 async def observe_interview_room(
@@ -218,10 +346,17 @@ async def get_admin_question_quality(
     include_demo: bool = Query(True, alias="includeDemo"),
     exclude_email: str | None = Query(None, alias="excludeEmail", max_length=120),
     since: datetime | None = Query(None),
-    _: dict = Depends(require_admin),
+    actor: dict = Depends(require_roles(QUESTION_AUTHOR)),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """Question quality per stage and source across stored sessions."""
+    """Question quality per stage and source across stored sessions.
+
+    The report is aggregate (rates per stage and source, no session or candidate
+    identity), so the interview expert reads it too; the candidate e-mail filter
+    is an admin-only operational control.
+    """
+    if "ADMIN" not in {str(r).upper() for r in actor.get("roles", [])}:
+        exclude_email = None
     report = await interview_question_quality_report(
         db, since=since, include_demo=include_demo, exclude_email_pattern=exclude_email
     )

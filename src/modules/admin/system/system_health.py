@@ -6,10 +6,9 @@ dependency never blocks the page:
 
 * database: ``SELECT 1`` round trip, and the applied migration against the
   newest one in ``migrations/versions``;
-* RabbitMQ: a passive declare of each work queue on a throwaway channel gives
-  the messages waiting and the consumers listening. No consumer on a queue
-  means no worker is taking that kind of job (CV parsing, JD parsing,
-  matching), which is how a stopped worker shows up;
+* RabbitMQ: a passive declare of each configured and Celery-routed work queue
+  on a throwaway channel gives the messages waiting and the consumers listening.
+  No consumer on a queue means no worker is taking that kind of job;
 * LiveKit: the rooms open now and how many have people in them;
 * voice agent: the newest interview event written by the voice room, since
   the agent registers with LiveKit and has no endpoint of its own;
@@ -19,6 +18,7 @@ dependency never blocks the page:
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -33,6 +33,7 @@ from src.core.config import get_settings
 from src.modules.admin.system.repository import database_snapshot, latest_voice_event
 
 CHECK_TIMEOUT = 4.0
+logger = logging.getLogger(__name__)
 SLOW_DB_MS = 500
 QUEUE_BACKLOG_WARN = 20
 # An open room with people in it gets voice events every few seconds while the agent talks.
@@ -77,7 +78,48 @@ async def database_check(db: AsyncSession) -> dict[str, Any]:
 
 def _queues() -> list[tuple[str, str]]:
     s = get_settings()
-    return [("cv", s.rabbitmq_cv_queue), ("jd", s.rabbitmq_jd_queue), ("matching", s.rabbitmq_matching_queue)]
+    # Seed the shared broker queues, including queues with a dedicated business
+    # label. De-duplicate by actual broker name so aliases never make duplicate rows.
+    queues: dict[str, str] = {}
+
+    def add(key: str, value: Any) -> None:
+        name = getattr(value, "name", value)
+        if isinstance(name, str) and name.strip():
+            queues.setdefault(name.strip(), key)
+
+    queue_labels = {
+        "rabbitmq_cv_queue": "cv",
+        "rabbitmq_jd_queue": "jd",
+        "rabbitmq_matching_queue": "matching",
+        "rabbitmq_interview_evaluation_queue": "interview_evaluation",
+    }
+    for field_name in getattr(type(s), "model_fields", {}):
+        if field_name.startswith("rabbitmq_") and field_name.endswith("_queue"):
+            key = queue_labels.get(field_name, field_name.removeprefix("rabbitmq_").removesuffix("_queue"))
+            add(key, getattr(s, field_name, None))
+
+    # Celery is the source of truth for worker queues. Reading its resolved
+    # routes, declared queues and default queue means new task queues are
+    # monitored without adding another entry to this health check.
+    try:
+        from src.workers.celery_app import celery_app
+
+        add("celery_default", celery_app.conf.task_default_queue or "celery")
+        for queue in celery_app.conf.task_queues or ():
+            add(getattr(queue, "name", "celery_queue"), queue)
+
+        routes = celery_app.conf.task_routes or {}
+        route_values = routes.values() if isinstance(routes, dict) else routes
+        for route in route_values:
+            if isinstance(route, dict) and route.get("queue"):
+                value = route["queue"]
+                add(getattr(value, "name", value), value)
+            elif isinstance(route, str):
+                add(route, route)
+    except Exception:  # noqa: BLE001 - retain configured queues if Celery cannot load
+        logger.warning("Could not inspect Celery queue routes for health checks", exc_info=True)
+
+    return [(key, name) for name, key in queues.items()]
 
 
 def queue_status(queues: list[dict[str, Any]]) -> tuple[str, str | None]:
@@ -92,31 +134,47 @@ def queue_status(queues: list[dict[str, Any]]) -> tuple[str, str | None]:
 
 
 async def rabbitmq_check() -> dict[str, Any]:
+    import aio_pika
+
+    settings = get_settings()
     from src.infrastructure.rabbitmq import rabbitmq
 
-    connection = rabbitmq.connection
+    owned_connection = None
+    if settings.celery_broker_url == settings.rabbitmq_url:
+        connection = rabbitmq.connection
+    else:
+        # The RabbitMQ publisher and Celery may be configured against different
+        # brokers; inspect Celery's broker because that's where task queues live.
+        owned_connection = await aio_pika.connect_robust(settings.celery_broker_url, timeout=CHECK_TIMEOUT)
+        connection = owned_connection
     if connection is None or connection.is_closed:
+        if owned_connection and not owned_connection.is_closed:
+            await owned_connection.close()
         return check("rabbitmq", "down", "not_connected", queues=[])
     queues: list[dict[str, Any]] = []
-    for key, name in _queues():
-        # A passive declare of a missing queue closes its channel: one channel per queue.
-        channel = await connection.channel()
-        try:
-            queue = await channel.declare_queue(name, passive=True)
-            result = queue.declaration_result
-            queues.append(
-                {
-                    "key": key,
-                    "name": name,
-                    "messages": int(result.message_count or 0),
-                    "consumers": int(result.consumer_count or 0),
-                }
-            )
-        except Exception:  # noqa: BLE001 - queue not declared yet (no worker ever started)
-            queues.append({"key": key, "name": name, "messages": None, "consumers": None, "missing": True})
-        finally:
-            if not channel.is_closed:
-                await channel.close()
+    try:
+        for key, name in _queues():
+            # A passive declare of a missing queue closes its channel: one channel per queue.
+            channel = await connection.channel()
+            try:
+                queue = await channel.declare_queue(name, passive=True)
+                result = queue.declaration_result
+                queues.append(
+                    {
+                        "key": key,
+                        "name": name,
+                        "messages": int(result.message_count or 0),
+                        "consumers": int(result.consumer_count or 0),
+                    }
+                )
+            except Exception:  # noqa: BLE001 - queue not declared yet (no worker ever started)
+                queues.append({"key": key, "name": name, "messages": None, "consumers": None, "missing": True})
+            finally:
+                if not channel.is_closed:
+                    await channel.close()
+    finally:
+        if owned_connection and not owned_connection.is_closed:
+            await owned_connection.close()
     status, detail = queue_status(queues)
     return check("rabbitmq", status, detail, queues=queues)
 
