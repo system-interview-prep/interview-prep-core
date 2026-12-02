@@ -93,6 +93,14 @@ class MatchRun:
     started: float = field(default_factory=time.perf_counter)
 
 
+#: Prefix for the ``purpose`` of every model call made in this context --
+#: ``"speculative."`` while the voice preview endpoint runs, so a speculative
+#: call is told apart from the canonical one with the same caller (the §13
+#: pilot found 48 such calls per session invisible to the budget and report).
+current_purpose_prefix: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "ai_purpose_prefix", default=""
+)
+
 current_match_run: contextvars.ContextVar[MatchRun | None] = contextvars.ContextVar(
     "pipeline_match_run", default=None
 )
@@ -582,6 +590,19 @@ def record_cv_event(event: str, fields: dict[str, Any]) -> None:
         logger.debug("cv event dropped", exc_info=True)
 
 
+
+_ERROR_MESSAGE_CHARS = 200
+
+
+def _masked_error(message: str | None) -> str | None:
+    """One short line of an exception, with emails, phones and known names masked."""
+    value = " ".join(str(message or "").split())[:_ERROR_MESSAGE_CHARS]
+    if not value:
+        return None
+    from src.infrastructure.langfuse.privacy import mask
+
+    return str(mask(data=value))
+
 def record_ai_call(
     *,
     purpose: str,
@@ -607,7 +628,7 @@ def record_ai_call(
         capture = bool(get_settings().ai_call_log_capture_text)
         row = {
             "session_id": current_session_id.get(),
-            "purpose": purpose[:160],
+            "purpose": (current_purpose_prefix.get() + purpose)[:160],
             "provider": provider[:32],
             "model": (model or "")[:120] or None,
             "status": status[:12],
@@ -617,7 +638,9 @@ def record_ai_call(
             "input_chars": input_chars,
             "output_chars": output_chars,
             "error_type": (error_type or "")[:120] or None,
-            "error_message": (error_message or "")[:500] or None,
+            # Provider and parser errors can quote the prompt (CV text, an
+            # email): masked like every Langfuse payload, and short.
+            "error_message": _masked_error(error_message),
             "input_preview": (input_text or "")[:2000] if capture and input_text else None,
             "output_preview": (output_text or "")[:2000] if capture and output_text else None,
             "created_at": datetime.now(UTC),
@@ -694,7 +717,7 @@ class ai_call_timer:
 def caller_purpose(depth: int = 2) -> str:
     """``area.file.Function`` of the code that called the model wrapper.
 
-    ``interviews.interview_engine.InterviewCoreEngine._generate_probe_question``:
+    ``interviews.turn_engine.InterviewCoreEngine._generate_probe_question``:
     the module area keeps same-named files apart (CV and JD both parse in
     ``hybrid.py``).
     """

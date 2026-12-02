@@ -13,6 +13,8 @@ celery_app = Celery(
         "src.workers.tasks.cv",
         "src.workers.tasks.job_description",
         "src.workers.tasks.question_bank",
+        "src.workers.tasks.interview_memory",
+        "src.workers.tasks.interview_evaluation",
     ],
 )
 celery_app.conf.update(
@@ -26,6 +28,11 @@ celery_app.conf.update(
         "job_description.*": {"queue": settings.rabbitmq_jd_queue},
         # Question pre-generation follows JD publishing; reuse its queue.
         "question_bank.*": {"queue": settings.rabbitmq_jd_queue},
+        # Grading a closed interview takes minutes: its own queue, consumed by
+        # the worker-interview service, so CV parsing never waits behind it.
+        "interview.evaluation.*": {"queue": settings.rabbitmq_interview_evaluation_queue},
+        # interview.memory.* (post-session memory extraction) stays on the
+        # default "celery" queue, which the worker already consumes (V2 spec §9).
     },
 )
 

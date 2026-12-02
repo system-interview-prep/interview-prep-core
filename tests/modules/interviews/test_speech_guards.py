@@ -8,18 +8,15 @@ from __future__ import annotations
 
 import pytest
 
-from src.modules.interviews.core.interview_engine import (
+from src.modules.interviews.core.conversation.turn_engine import (
     acknowledgement_rejection_reason,
     checked_probe,
     clarify_rejection_reason,
     validate_probe_text,
 )
-from src.modules.interviews.core.interviewer_voice import (
-    candidate_block,
-    looks_like_injection,
-    probe_rejection_reason,
-    qna_rejection_reason,
-)
+from src.modules.interviews.core.guardrails.common import candidate_block
+from src.modules.interviews.core.guardrails.input import looks_like_injection
+from src.modules.interviews.core.guardrails.output import probe_rejection_reason, qna_rejection_reason
 
 ANSWER = "Em dùng Redis làm cache, đặt TTL năm phút và xoá key sau khi ghi database."
 QUESTION = "Khi dữ liệu trong Redis cache bị cũ so với database, bạn xử lý invalidation thế nào?"
@@ -97,7 +94,7 @@ def test_candidate_block_cannot_be_closed_and_long_answers_are_cut() -> None:
     ],
 )
 def test_praise_and_verdicts_in_acknowledgements_are_rejected(ack: str) -> None:
-    assert acknowledgement_rejection_reason(ack, True, answer=ANSWER)
+    assert acknowledgement_rejection_reason(ack, answer=ANSWER)
 
 
 @pytest.mark.parametrize(
@@ -111,7 +108,7 @@ def test_praise_and_verdicts_in_acknowledgements_are_rejected(ack: str) -> None:
     ],
 )
 def test_neutral_acknowledgements_still_pass(ack: str) -> None:
-    assert acknowledgement_rejection_reason(ack, True, answer=ANSWER) is None
+    assert acknowledgement_rejection_reason(ack, answer=ANSWER) is None
 
 
 # --- Câu hỏi thêm -------------------------------------------------------------------
@@ -124,15 +121,10 @@ def test_neutral_acknowledgements_still_pass(ack: str) -> None:
         ("Khi hai request cùng ghi, bạn có dùng SELECT FOR UPDATE để khoá dòng không?", "hints_answer"),
         ("Hay đấy, vậy khi Redis sập thì sao?", "evaluative"),
         ("Câu trả lời khá ổn, nhưng khi Redis sập thì sao?", "evaluative"),
-        ("Bạn có biết write-through cache không, và vì sao nó tránh dữ liệu cũ?", "two_questions"),
+        ("Bạn có biết write-through cache không, và vì sao nó tránh dữ liệu cũ?", "hints_answer"),
         ("Bạn chưa nói đến race condition, khi hai request cùng ghi thì sao?", "verdict_hint"),
         ("Bạn có dùng circuit breaker không?", "leading_question"),
         ("Câu này dễ thôi, bạn dùng gì để xoá key?", "evaluative"),
-        (
-            "Vậy khi cache bị stale thì bạn xử lý thế nào, và bạn đo độ trễ ra sao "
-            "với từng cách trong production thật?",
-            "too_long",
-        ),
     ],
 )
 def test_bad_follow_ups_are_rejected(probe: str, reason: str) -> None:
@@ -157,9 +149,18 @@ def test_good_follow_ups_pass(probe: str) -> None:
 
 def test_checked_probe_drops_a_hint_from_the_rubric() -> None:
     probe = "Có nhiều node thì bạn dùng pub/sub hay cách nào để đồng bộ?"
-    assert checked_probe(probe, is_vi=True, question=QUESTION, answer=ANSWER, rubric=RUBRIC) is None
+    assert checked_probe(probe, question=QUESTION, answer=ANSWER, rubric=RUBRIC) is None
     # Without the rubric the same line is a fair question.
-    assert checked_probe(probe, is_vi=True, question=QUESTION, answer=ANSWER) == probe
+    assert checked_probe(probe, question=QUESTION, answer=ANSWER) == probe
+
+
+def test_long_two_question_followup_is_not_rejected_for_its_length() -> None:
+    probe = (
+        "Cảm ơn bạn đã giới thiệu về trường học của mình! Ngoài việc học, bạn có thể chia sẻ thêm về lý do "
+        "bạn quan tâm đến vị trí này không? Mục tiêu nghề nghiệp của bạn trong tương lai là gì?"
+    )
+
+    assert checked_probe(probe, question=QUESTION, answer=ANSWER) == probe
 
 
 # --- Câu giải thích lại --------------------------------------------------------------
@@ -168,10 +169,10 @@ def test_checked_probe_drops_a_hint_from_the_rubric() -> None:
 def test_clarification_may_not_name_the_expected_answer_or_judge_difficulty() -> None:
     hinted = "Ý mình là khi cache cũ, bạn làm gì, ví dụ dùng write-through hoặc versioning?"
     unsure = "Em chưa hiểu"
-    assert clarify_rejection_reason(hinted, is_vi=True, question=QUESTION, answer=unsure, rubric=RUBRIC)
-    assert clarify_rejection_reason("Câu này dễ thôi, bạn cứ nói cách xoá cache.", is_vi=True) == "evaluative"
+    assert clarify_rejection_reason(hinted, question=QUESTION, answer=unsure, rubric=RUBRIC)
+    assert clarify_rejection_reason("Câu này dễ thôi, bạn cứ nói cách xoá cache.") == "evaluative"
     fair = "Ý mình là khi dữ liệu trong cache khác với database, bạn làm gì để chúng khớp lại?"
-    assert clarify_rejection_reason(fair, is_vi=True, question=QUESTION, answer=unsure, rubric=RUBRIC) is None
+    assert clarify_rejection_reason(fair, question=QUESTION, answer=unsure, rubric=RUBRIC) is None
 
 
 # --- Trả lời câu hỏi ngược --------------------------------------------------------------
@@ -216,3 +217,54 @@ def test_a_follow_up_may_name_the_situation_but_not_the_technique() -> None:
     technique = "Khi hai request cùng ghi một key, versioning giúp gì?"
     reason = probe_rejection_reason(technique, _leak, question=QUESTION, answer=answer, rubric=rubric)
     assert reason == "hints_answer"
+
+
+# --- Redirect back to the pending question -----------------------------------
+
+
+def test_a_redirect_may_contain_the_question_it_returns_to() -> None:
+    """The acknowledgement guard is the wrong one for a redirect.
+
+    Measured against the real provider, reusing
+    ``acknowledgement_rejection_reason`` for the Unified Thinker's
+    ``redirect_text`` rejected three of four live turns on ``is_question``
+    alone — a redirect's job is to bring the candidate back to the question, so
+    it normally ends in one. Each rejection cost a second provider call to
+    write a line no better than the one discarded.
+    """
+    from src.modules.interviews.core.guardrails.output import (
+        acknowledgement_rejection_reason,
+        redirect_rejection_reason,
+    )
+
+    off_topic = "Dạ hôm nay trời mưa to quá, em đi làm bị kẹt xe gần một tiếng."
+    redirect = "Mình quay lại câu hỏi nhé: bạn thiết kế index cho bảng đơn hàng thế nào?"
+
+    assert acknowledgement_rejection_reason(redirect, answer=off_topic) == "is_question"
+    assert redirect_rejection_reason(redirect, answer=off_topic) is None
+
+
+@pytest.mark.parametrize(
+    "redirect,reason",
+    [
+        ("Câu trả lời chưa đúng, mình quay lại câu hỏi nhé.", "evaluative"),
+        ("Mình quay lại nhé, bạn dùng composite index trên (user_id, created_at) chứ?", "hints_answer"),
+        ("Bạn chưa nói gì đến index cả, quay lại câu hỏi nhé.", "verdict_hint"),
+    ],
+)
+def test_a_redirect_still_cannot_grade_or_give_the_answer(redirect: str, reason: str) -> None:
+    """Dropping ``is_question`` must not drop anything else.
+
+    Everything the acknowledgement guard forbids a redirect still forbids:
+    judging the candidate, saying what the answer lacked, or steering back by
+    naming the technique the rubric wanted.
+    """
+    from src.modules.interviews.core.guardrails.output import redirect_rejection_reason
+
+    question = "Bạn thiết kế index cho bảng đơn hàng thế nào?"
+    rubric = "chọn cột index, cardinality, composite index"
+    off_topic = "Dạ hôm nay trời mưa to quá."
+
+    assert redirect_rejection_reason(
+        redirect, answer=off_topic, question=question, rubric=rubric
+    ) == reason

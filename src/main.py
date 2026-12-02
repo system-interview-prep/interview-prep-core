@@ -21,11 +21,14 @@ from src.modules.admin_users import build_module as build_admin_users_module
 from src.modules.auth import build_module as build_auth_module
 from src.modules.health import build_module as build_health_module
 from src.modules.interviews import build_module as build_interviews_module
-from src.modules.interviews.agent.checkpoints import interview_checkpoint_lifespan
-from src.modules.interviews.application.admin_notifier import notifier as admin_notifier
-from src.modules.interviews.application.pipeline_live import bridge as pipeline_live_bridge
-from src.modules.interviews.application.session_reaper import session_reaper_loop
-from src.modules.interviews.planning.planner import configured_planner_policy
+from src.modules.interviews.graph.checkpoints import interview_checkpoint_lifespan
+from src.modules.interviews.admin.admin_notifier import notifier as admin_notifier
+from src.modules.interviews.admin.pipeline_live import bridge as pipeline_live_bridge
+from src.modules.interviews.session.session_reaper import session_reaper_loop
+from src.modules.interviews.memory import candidate_memory as _candidate_memory
+from src.modules.interviews.memory.extraction_job import reconcile_loop as _memory_reconcile_loop
+from src.modules.interviews.jobs.evaluation_job import reconcile_loop as _evaluation_reconcile_loop
+from src.modules.interviews.agents.planner.planner import configured_planner_policy
 from src.modules.job_descriptions import build_module as build_job_descriptions_module
 from src.modules.matching import build_module as build_matching_module
 from src.modules.notifications import build_module as build_notifications_module
@@ -72,20 +75,14 @@ async def _start_livekit_agent(settings: object) -> asyncio.subprocess.Process |
     if run_mode not in {"dev", "start"}:
         raise RuntimeError("LIVEKIT_AGENT_RUN_MODE must be 'dev' or 'start'")
 
-    agent_script = (
-        Path(__file__).resolve().parent
-        / "modules"
-        / "interviews"
-        / "adapters"
-        / "voice"
-        / "livekit_agent.py"
-    )
+    project_root = Path(__file__).resolve().parent.parent
     try:
         process = await asyncio.create_subprocess_exec(
             sys.executable,
-            str(agent_script),
+            "-m",
+            "src.modules.interviews.realtime.runtime",
             run_mode,
-            cwd=str(agent_script.parents[3]),
+            cwd=str(project_root),
         )
     except OSError:
         logger.exception("Could not start the LiveKit agent process")
@@ -127,6 +124,8 @@ async def bootstrap_question_bank_schema(engine: object) -> None:
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     livekit_agent: asyncio.subprocess.Process | None = None
     session_reaper: asyncio.Task[None] | None = None
+    memory_reconciler: asyncio.Task[None] | None = None
+    evaluation_reconciler: asyncio.Task[None] | None = None
     settings = get_settings()
     # Validate the opt-in interview planner policy before serving traffic. A bad
     # value used to surface only when a candidate called POST /plan, and the
@@ -145,6 +144,17 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             session_reaper = asyncio.create_task(
                 session_reaper_loop(SessionFactory), name="interview-session-reaper"
             )
+            # Re-dispatch closed sessions whose grading never started or never
+            # finished (broker down at close, worker lost, retry lost).
+            evaluation_reconciler = asyncio.create_task(
+                _evaluation_reconcile_loop(SessionFactory), name="interview-evaluation-reconciler"
+            )
+            if _candidate_memory.enabled() == "readwrite":
+                # V2 spec §9: re-dispatch graded sessions whose memory extraction
+                # was never dispatched or never finished (memory/extraction_job.py).
+                memory_reconciler = asyncio.create_task(
+                    _memory_reconcile_loop(SessionFactory), name="interview-memory-reconciler"
+                )
             # Pushes pipeline activity to open admin pages (socket.io /admin-pipeline).
             await pipeline_live_bridge.start()
             # Turns new AI pipeline problems into admin notifications.
@@ -157,6 +167,12 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
                 if session_reaper is not None:
                     session_reaper.cancel()
                     await asyncio.gather(session_reaper, return_exceptions=True)
+                if memory_reconciler is not None:
+                    memory_reconciler.cancel()
+                    await asyncio.gather(memory_reconciler, return_exceptions=True)
+                if evaluation_reconciler is not None:
+                    evaluation_reconciler.cancel()
+                    await asyncio.gather(evaluation_reconciler, return_exceptions=True)
                 await _stop_livekit_agent(livekit_agent)
 
 
@@ -168,15 +184,9 @@ def _message(detail: object) -> str:
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    app = FastAPI(title="Interview Prep API", version="0.1.0", lifespan=lifespan)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=settings.cors_origins,
-        allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type"],
-    )
-
+    # The OpenAPI schema lists every admin route and parameter; it is not served in production.
+    docs = {} if settings.api_docs_enabled else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    app = FastAPI(title="Interview Prep API", version="0.1.0", lifespan=lifespan, **docs)
     @app.exception_handler(HTTPException)
     async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
         return JSONResponse(
@@ -210,4 +220,12 @@ def create_app() -> FastAPI:
 
 
 fastapi_app = create_app()
-asgi_app = socketio.ASGIApp(sio, other_asgi_app=fastapi_app)
+settings = get_settings()
+asgi_app = CORSMiddleware(
+    app=socketio.ASGIApp(sio, other_asgi_app=fastapi_app),
+    allow_origins=settings.cors_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
+    expose_headers=["X-Voice-Lab-Elapsed-Ms", "X-Speech-Provider", "X-Speech-Model"],
+)

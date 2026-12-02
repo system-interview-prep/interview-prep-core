@@ -232,3 +232,18 @@ def test_flush_notifies_live_listeners_only_after_a_successful_write(recorder, m
         assert seen == []
     finally:
         pe.remove_live_listener(seen.append)
+
+
+def test_error_message_is_short_and_masked(recorder, monkeypatch):
+    """S11: a provider error that quotes the prompt must not store an email or a long excerpt."""
+    from src.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "ai_call_log_capture_text", False)
+    pe.current_session_id.set("s3")
+    long_tail = "x" * 400
+    with pytest.raises(RuntimeError), pe.ai_call_timer("engine.probe", provider="openai", model="gpt"):
+        raise RuntimeError(f"bad request: candidate nguyen.van.a@example.com said {long_tail}")
+    (err,) = recorder.calls
+    assert "@example.com" not in err["error_message"]
+    assert "[email]" in err["error_message"]
+    assert len(err["error_message"]) <= 200

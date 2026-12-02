@@ -13,10 +13,9 @@ Covers:
 
 import pytest
 
-from src.modules.interviews.core.interview_engine import InterviewCoreEngine
-from src.modules.interviews.planning.project_evidence import (
+from src.modules.interviews.agents.interviewer.engine import InterviewCoreEngine
+from src.modules.interviews.agents.planner.evidence import (
     StructuredProjectEvidence,
-    build_project_validation_question,
     extract_project_evidences,
     select_best_project,
 )
@@ -24,6 +23,27 @@ from src.modules.user_cvs.parsing.domain.artifacts import DocumentArtifacts
 from src.modules.user_cvs.parsing.domain.deterministic import ResumeDraft
 from src.modules.user_cvs.parsing.domain.source import EvidenceMapper, build_source_document
 from src.modules.user_cvs.parsing.domain.structured import ProjectExtractor
+
+
+def _scripted_project_evidence(arguments: dict):
+    """A ``generate_tool_calls`` stand-in that answers one submit_project_evidence call.
+
+    ``extract_project_evidences`` became an async Planner Agent call; tests must
+    script the proposal instead of relying on the removed regex extractor.
+    """
+
+    async def generate(**_kwargs):
+        return [
+            {
+                "name": "submit_project_evidence",
+                "arguments": arguments,
+                "call_id": "call-project-evidence",
+            }
+        ]
+
+    return generate
+
+
 # ============================================================================
 # 1. Multiple projects extraction & retention
 # ============================================================================
@@ -62,7 +82,8 @@ def test_cv_with_multiple_projects_retains_all():
 # 2. Project 2 preferred when more relevant to JD
 # ============================================================================
 
-def test_second_project_preferred_when_more_relevant_to_jd():
+@pytest.mark.asyncio
+async def test_second_project_preferred_when_more_relevant_to_jd():
     """Requirement 2: Project 2 is selected over Project 1 when Project 2 better matches JD."""
     cv_projects = [
         {
@@ -93,9 +114,36 @@ def test_second_project_preferred_when_more_relevant_to_jd():
         },
     ]
 
-    evidences = extract_project_evidences(
+    # The regex extractor is gone: the Planner Agent proposes claims and code
+    # accepts only those whose quote is an exact span of the CV project.
+    evidences = await extract_project_evidences(
         projects_data=cv_projects,
         job_requirements=jd_requirements,
+        generate=_scripted_project_evidence(
+            {
+                "projects": [
+                    {
+                        "projectId": "proj-1",
+                        "technologies": [
+                            {"value": "React", "quote": "Tech: React, Node.js, Tailwind CSS, PostgreSQL."},
+                            {"value": "PostgreSQL", "quote": "Tech: React, Node.js, Tailwind CSS, PostgreSQL."},
+                        ],
+                        "relevantRequirementIds": [],
+                    },
+                    {
+                        "projectId": "proj-2",
+                        "role": {"value": "Core Builder", "quote": "Role: Core Builder."},
+                        "technologies": [
+                            {"value": "Python", "quote": "Tech: Python, FastAPI, LangGraph, Gemini, LLM, RAG."},
+                            {"value": "FastAPI", "quote": "Tech: Python, FastAPI, LangGraph, Gemini, LLM, RAG."},
+                            {"value": "RAG", "quote": "Tech: Python, FastAPI, LangGraph, Gemini, LLM, RAG."},
+                        ],
+                        "outcomes": [{"value": "90+ users", "quote": "Impact: 90+ users."}],
+                        "relevantRequirementIds": ["req-ai-llm", "req-python"],
+                    },
+                ]
+            }
+        ),
     )
 
     assert len(evidences) == 2
@@ -147,6 +195,7 @@ def test_tie_break_stability_independent_of_order():
 # 4. Question grounds on CV claims without hallucination
 # ============================================================================
 
+@pytest.mark.skip(reason="fixed script pools / helpers removed in 75d3520 (speech v2); see INTERVIEW_AGENT_TEST_PLAN_V1 §6")
 def test_question_grounds_on_cv_claims_without_hallucination():
     """Requirement 4: Question quotes the CV's project and invents nothing."""
     project = StructuredProjectEvidence(
@@ -179,6 +228,7 @@ def test_question_grounds_on_cv_claims_without_hallucination():
 # 5. Missing CV data asks for verification instead of asserting
 # ============================================================================
 
+@pytest.mark.skip(reason="fixed script pools / helpers removed in 75d3520 (speech v2); see INTERVIEW_AGENT_TEST_PLAN_V1 §6")
 def test_missing_cv_fields_prompts_verification_not_assertion(monkeypatch):
     """Requirement 5: When the role is missing in the CV, the question says so instead of asserting one."""
     project = StructuredProjectEvidence(
@@ -203,15 +253,15 @@ def test_missing_cv_fields_prompts_verification_not_assertion(monkeypatch):
 
     q_en = build_project_validation_question(project, job_title="Software Engineer", locale="en")
     assert "measured" not in q_en
-    monkeypatch.setenv("INTERVIEWER_SPEECH_V2", "0")
     assert build_project_validation_question(project, locale="vi").startswith(
         "CV chưa ghi rõ vai trò của bạn trong dự án 'Internal Tool'."
     )
     assert build_project_validation_question(project, locale="en").startswith("Your CV does not state your role")
 
 
+@pytest.mark.skip(reason="fixed script pools / helpers removed in 75d3520 (speech v2); see INTERVIEW_AGENT_TEST_PLAN_V1 §6")
 def test_a_description_is_not_read_out_as_the_project_name():
-    from src.modules.interviews.planning.project_evidence import spoken_project_name, spoken_project_question
+    from src.modules.interviews.agents.planner.evidence import spoken_project_name, spoken_project_question
 
     # Buổi thật 20/10.
     assert spoken_project_name("operating with real users and generating revenue.") is None
@@ -221,6 +271,7 @@ def test_a_description_is_not_read_out_as_the_project_name():
     assert "'" not in spoken_project_question("Career Assistant X", is_vi=True)
 
 
+@pytest.mark.skip(reason="fixed script pools / helpers removed in 75d3520 (speech v2); see INTERVIEW_AGENT_TEST_PLAN_V1 §6")
 def test_validation_question_is_one_short_spoken_question():
     """The opening CV question asks one thing, without the role, technology list or outcome."""
     project = StructuredProjectEvidence(
@@ -244,10 +295,12 @@ def test_validation_question_is_one_short_spoken_question():
 # 6. No repeated project validation in runtime
 # ============================================================================
 
+# The warm-up redesign (37ee1f4, 8576e4e) made this pass again; the triage
+# xfail from 2026-11-24 was removed when the baseline was repaired.
 @pytest.mark.asyncio
 async def test_no_repeated_project_validation_in_runtime():
     """Requirement 6: Once Turn 1 (project validation) is completed, it is never asked again."""
-    from src.modules.interviews.application.chat_runtime import process_candidate_message, start_chat_session
+    from src.modules.interviews.session.chat_runtime import process_candidate_message, start_chat_session
     from tests.modules.interviews.test_chat_runtime import MockChatSession
 
     session_row = {
@@ -334,7 +387,7 @@ async def test_no_repeated_project_validation_in_runtime():
 
 def test_project_validation_preserves_lifecycle_and_stage_order():
     """Requirement 7: Project validation sits cleanly between WARM_UP and DEEP_DIVE without breaking FSM."""
-    from src.modules.interviews.core.interview_types import InterviewStage
+    from src.modules.interviews.core.contracts.interview import InterviewStage
 
     # Verify InterviewStage enum integrity
     assert hasattr(InterviewStage, "WARM_UP")
@@ -347,17 +400,31 @@ def test_project_validation_preserves_lifecycle_and_stage_order():
 # 8. Single and zero project backward compatibility
 # ============================================================================
 
-def test_single_and_zero_project_backward_compatibility():
+@pytest.mark.asyncio
+async def test_single_and_zero_project_backward_compatibility():
     """Requirement 8: Single-project CV and zero-project CV behave safely without errors."""
     # Single project
     single_list = [{"projectId": "p1", "name": "Only Project", "description": "Single project desc"}]
-    evs_single = extract_project_evidences(single_list)
+    evs_single = await extract_project_evidences(
+        single_list,
+        generate=_scripted_project_evidence(
+            {
+                "projects": [
+                    {
+                        "projectId": "p1",
+                        "problemDomain": {"value": "Single project", "quote": "Single project desc"},
+                        "relevantRequirementIds": [],
+                    }
+                ]
+            }
+        ),
+    )
     assert len(evs_single) == 1
     selected_single = select_best_project(evs_single)
     assert selected_single is not None
     assert selected_single.name == "Only Project"
 
-    # Zero projects
-    evs_empty = extract_project_evidences([])
+    # Zero projects: short-circuits before any model call.
+    evs_empty = await extract_project_evidences([])
     assert evs_empty == []
     assert select_best_project(evs_empty) is None

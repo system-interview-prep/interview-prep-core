@@ -19,12 +19,18 @@ def test_candidate_evaluation_view_drops_every_hiring_verdict_field() -> None:
         "decision_recommendation": "REJECT",
         "decisionRecommendation": "REJECT",
         "recommendation": "REJECT",
+        "recruiter_summary": "Rủi ro nếu tuyển: thiếu kinh nghiệm vận hành.",
+        "recruiterSummary": "Rủi ro nếu tuyển: thiếu kinh nghiệm vận hành.",
+        "red_flags": ["Chưa nêu số liệu."],
         "candidate_feedback": "Nêu rõ kết quả đo được.",
     }
 
     view = interview_router._candidate_evaluation_view(stored)
 
-    assert not {"decision_recommendation", "decisionRecommendation", "recommendation"} & view.keys()
+    assert not {
+        "decision_recommendation", "decisionRecommendation", "recommendation", "recruiter_summary", "recruiterSummary"
+    } & view.keys()
+    assert view["red_flags"] == ["Chưa nêu số liệu."]  # coaching stays
     assert view["overallScore"] == 6.8
     assert view["candidate_feedback"] == "Nêu rõ kết quả đo được."
     assert "REJECT" in stored.values()  # the stored record itself is untouched
@@ -37,14 +43,22 @@ async def test_get_evaluation_never_returns_a_hiring_verdict(monkeypatch: pytest
     async def stored_evaluation(*, db, session_id):
         return {"sessionId": session_id, "overallScore": 4.0, "decisionRecommendation": "REJECT"}
 
+    async def with_vision(_db, _sid, report):
+        return {**report, "vision_assessment": {"status": "scored", "score": 70.0}}
+
     monkeypatch.setattr(interview_router, "_owned_session", owned)
     monkeypatch.setattr(interview_router, "get_session_evaluation", stored_evaluation)
+    monkeypatch.setattr(interview_router, "attach_vision_assessment", with_vision)
 
     body = await interview_router.get_session_evaluation_endpoint(
         session_id="ses-1", user={"sub": "user-a", "roles": []}, db=object()
     )
 
-    assert body == {"sessionId": "ses-1", "overallScore": 4.0}
+    # The camera summary rides beside the report; the hiring verdict is still removed.
+    assert body == {
+        "sessionId": "ses-1", "overallScore": 4.0,
+        "vision_assessment": {"status": "scored", "score": 70.0},
+    }
 
 
 class _CapturingDb:
@@ -75,7 +89,7 @@ async def test_owned_session_survives_a_deleted_cv() -> None:
 async def test_session_list_keeps_sessions_whose_cv_was_deleted() -> None:
     db = _CapturingDb(None)
 
-    await interview_router.list_interview_sessions(user={"sub": "user-a"}, db=db)
+    await interview_router.list_interview_sessions(user={"sub": "user-a"}, db=db, limit=100, offset=0)
 
     assert "resume_id IS NOT NULL" not in db.sql[0]
     assert "p.id IS NOT NULL" in db.sql[0]

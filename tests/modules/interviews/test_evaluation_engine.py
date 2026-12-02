@@ -3,11 +3,11 @@ import json
 import unittest
 from unittest.mock import AsyncMock
 
-from src.modules.interviews.evaluation.evaluation_engine import (
+from src.modules.interviews.agents.evaluator.grading import (
     EvaluationGradingError,
     InterviewEvaluationEngine,
 )
-from src.modules.interviews.evaluation.evaluation_types import (
+from src.modules.interviews.agents.evaluator.evaluation_types import (
     CompetencyScore,
     DecisionRecommendation,
     StarAnalysis,
@@ -136,6 +136,24 @@ class TestInterviewEvaluationEngine(unittest.IsolatedAsyncioTestCase):
         engine = InterviewEvaluationEngine(llm_client=MockLLM(text_payload=json.dumps({"feedback": "ok"})))
         result = await engine.evaluate_turn(self.sample_turn_input)
         self.assertFalse(result.graded)
+
+    async def test_no_attempt_without_a_score_is_a_zero_skip_not_a_grading_failure(self):
+        """The grader may omit the number for "không biết"; the policy sets it to 0 anyway.
+
+        The same prompt gets the same omission on every retry, so refusing it
+        made the whole report fail for good."""
+        payload = {"answer_status": "NO_ATTEMPT", "feedback": "Ứng viên không trả lời.", "strengths": ["x"]}
+        engine = InterviewEvaluationEngine(llm_client=MockLLM(json_payload=payload))
+        result = await engine.evaluate_turn(self.sample_turn_input)
+        self.assertTrue(result.graded)
+        self.assertEqual(result.score, 0.0)
+        self.assertEqual(result.outcome, "SKIPPED")
+        self.assertEqual(result.strengths, [])
+
+    async def test_a_score_written_as_text_is_still_read(self):
+        for raw, expected in (("8.5", 8.5), ("8,5/10", 8.5), (7, 7.0), ("mười", None), (True, None)):
+            with self.subTest(raw=raw):
+                self.assertEqual(InterviewEvaluationEngine._holistic_score({"score": raw}), expected)
 
     async def test_aggregate_session_scoring_and_radar_chart(self):
         """4. Kiểm tra tổng hợp điểm theo Competency phục vụ vẽ Radar Chart trên Frontend."""

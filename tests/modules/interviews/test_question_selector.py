@@ -1,9 +1,32 @@
-from src.modules.interviews.planning.question_selector import (
+from src.modules.interviews.agents.planner.selection import (
     _allowed_purposes,
     _Candidate,
     _candidate_rank,
+    _is_single_focus_question,
+    _prioritize_repeat,
     _snapshot,
 )
+
+
+def frozen_contract() -> dict:
+    """The Admin contract snapshot a READY plan must carry (acf4ccf).
+
+    ``question_selector`` validates ``plan_payload["blueprint"]["policy"]``
+    before it asks the Planner Agent to select, and raises when it is absent.
+    """
+    from src.modules.interviews.core.session_policy.blueprint import default_blueprint
+
+    return {"policy": default_blueprint().to_payload()}
+
+
+def test_generated_project_question_must_have_one_focus():
+    assert _is_single_focus_question("Trong dự án HamTech, bạn trực tiếp phụ trách phần nào?")
+    assert not _is_single_focus_question(
+        "Trong dự án HamTech, bạn đóng góp phần nào và giải quyết vấn đề kỹ thuật nào?"
+    )
+    assert not _is_single_focus_question(
+        "What did you own in the project, and why did you choose that approach?"
+    )
 
 
 def candidate(**overrides):
@@ -62,6 +85,15 @@ def test_rank_prefers_exact_locale_then_nearest_difficulty():
     assert [item.question_version_id for item in ranked] == ["exact", "hard", "lang"]
 
 
+def test_due_question_is_prioritized_and_missing_due_question_keeps_fresh_pool():
+    old = candidate(question_version_id="due-question")
+    new = candidate(question_version_id="new-question")
+    assert [item.question_version_id for item in _prioritize_repeat([new, old], "due-question")] == [
+        "due-question", "new-question"
+    ]
+    assert _prioritize_repeat([new, old], "retired-question") == [new, old]
+
+
 def test_snapshot_freezes_question_rubric_expected_points_and_target():
     item = candidate()
     target = {
@@ -100,7 +132,7 @@ def test_rank_salt_creates_session_level_diversity():
 import json
 import pytest
 from unittest.mock import AsyncMock, MagicMock
-from src.modules.interviews.planning.question_selector import (
+from src.modules.interviews.agents.planner.selection import (
     QuestionUnavailableError,
     _estimated_cost,
     _matches_archetype,
@@ -197,6 +229,7 @@ async def test_tc_pack_02_insufficient_floor_fail_closed():
         "status": "READY",
         "plan_payload": {
             "policyVersion": "interview-planner-v2-dynamic",
+            "blueprint": frozen_contract(),
             "targets": [
                 {
                     "conceptId": "concept-kafka",
@@ -336,6 +369,7 @@ def test_tc_pack_04_hard_ceiling_budget_non_exceedance():
     assert res is None
 
 
+@pytest.mark.live_llm(reason="LIVE: passed only through the real OPENAI_API_KEY in .env; needs a scripted LLM (tests/TRIAGE_2026-11-24.md)")
 @pytest.mark.asyncio
 async def test_tc_pack_05_atomic_preflight_no_partial_queue():
     """TC-PACK-05: 2 targets. Target 1 feasible, Target 2 impossible even after fallback.
@@ -428,6 +462,7 @@ async def test_tc_pack_05_atomic_preflight_no_partial_queue():
     assert result["uncoveredTargets"][0]["reason"] == "no_feasible_qualifying_subset"
 
 
+@pytest.mark.live_llm(reason="LIVE: passed only through the real OPENAI_API_KEY in .env; needs a scripted LLM (tests/TRIAGE_2026-11-24.md)")
 @pytest.mark.asyncio
 async def test_tc_pack_08_legacy_branch_invariance(monkeypatch):
     """TC-PACK-08: Plan with policyVersion = 'interview-planner-v1'.
@@ -527,7 +562,7 @@ async def test_tc_pack_08_legacy_branch_invariance(monkeypatch):
 
     session_row = {"id": "sess-tc-08", "plan_id": "plan-tc-08", "locale": "en-US"}
 
-    from src.modules.interviews.planning import question_selector
+    from src.modules.interviews.agents.planner import selection as question_selector
 
     # Stronger than spying on the old fallback helper: the module must offer no
     # way at all to synthesise an unreviewed prompt.
@@ -550,9 +585,10 @@ async def test_tc_pack_08_legacy_branch_invariance(monkeypatch):
     ]
 
 
+@pytest.mark.live_llm(reason="LIVE: passed only through the real OPENAI_API_KEY in .env; needs a scripted LLM (tests/TRIAGE_2026-11-24.md)")
 @pytest.mark.asyncio
 async def test_legacy_plan_with_enough_candidates_freezes_without_fallback(monkeypatch):
-    from src.modules.interviews.planning import question_selector
+    from src.modules.interviews.agents.planner import selection as question_selector
 
     plan_result = MagicMock()
     plan_result.mappings.return_value.one_or_none.return_value = {
@@ -617,9 +653,10 @@ async def test_legacy_plan_with_enough_candidates_freezes_without_fallback(monke
         assert snapshot.get("questionSource") != "deterministic_fallback_unreviewed"
 
 
+@pytest.mark.live_llm(reason="LIVE: passed only through the real OPENAI_API_KEY in .env; needs a scripted LLM (tests/TRIAGE_2026-11-24.md)")
 @pytest.mark.asyncio
 async def test_legacy_missing_later_target_is_dropped_and_reported(monkeypatch):
-    from src.modules.interviews.planning import question_selector
+    from src.modules.interviews.agents.planner import selection as question_selector
 
     plan_result = MagicMock()
     plan_result.mappings.return_value.one_or_none.return_value = {
@@ -757,6 +794,7 @@ async def test_question_selection_api_maps_insufficiency_to_safe_409(monkeypatch
     assert "rubric" not in serialized
 
 
+@pytest.mark.live_llm(reason="LIVE: passed only through the real OPENAI_API_KEY in .env; needs a scripted LLM (tests/TRIAGE_2026-11-24.md)")
 @pytest.mark.asyncio
 async def test_tc_pack_09_cross_target_allocation_correctness():
     """TC-PACK-09: Cross-Target Allocation Correctness.
@@ -785,6 +823,7 @@ async def test_tc_pack_09_cross_target_allocation_correctness():
         "status": "READY",
         "plan_payload": {
             "policyVersion": "interview-planner-v2-dynamic",
+            "blueprint": frozen_contract(),
             "targets": [
                 {
                     "conceptId": "target-t1",
@@ -945,6 +984,7 @@ async def test_tc_pack_10_unsatisfiable_global_assignment():
         "status": "READY",
         "plan_payload": {
             "policyVersion": "interview-planner-v2-dynamic",
+            "blueprint": frozen_contract(),
             "targets": [
                 {
                     "conceptId": "target-t1",
@@ -1031,6 +1071,7 @@ async def test_tc_pack_10_unsatisfiable_global_assignment():
         assert "UPDATE interview_session_plans" not in called_sql
 
 
+@pytest.mark.live_llm(reason="LIVE: passed only through the real OPENAI_API_KEY in .env; needs a scripted LLM (tests/TRIAGE_2026-11-24.md)")
 @pytest.mark.asyncio
 async def test_tc_pack_11_search_order_independence():
     """TC-PACK-11: Search Order Independence (Pure Solver + End-to-End Integration).
@@ -1331,6 +1372,7 @@ def test_tc_pack_12_three_target_backtracking():
     assert metrics.get("global_search_nodes", 0) >= 3
 
 
+@pytest.mark.live_llm(reason="LIVE: passed only through the real OPENAI_API_KEY in .env; needs a scripted LLM (tests/TRIAGE_2026-11-24.md)")
 @pytest.mark.asyncio
 async def test_turn_count_matches_actual_persisted_turns():
     """Verify turnCount in questionSelection matches actual persisted turns (K + 3)."""
@@ -1676,6 +1718,7 @@ def _legacy_db(targets, candidates_by_concept):
     return db, inserted_turns
 
 
+@pytest.mark.live_llm(reason="LIVE: passed only through the real OPENAI_API_KEY in .env; needs a scripted LLM (tests/TRIAGE_2026-11-24.md)")
 @pytest.mark.asyncio
 async def test_legacy_branch_honours_planner_question_count():
     """P2 must freeze exactly targetQuestionCount per target.
@@ -1730,6 +1773,7 @@ async def test_legacy_branch_honours_planner_question_count():
     assert stages[-1] == "BEHAVIORAL"
 
 
+@pytest.mark.live_llm(reason="LIVE: passed only through the real OPENAI_API_KEY in .env; needs a scripted LLM (tests/TRIAGE_2026-11-24.md)")
 @pytest.mark.asyncio
 async def test_legacy_branch_does_not_force_a_coding_question():
     """P2 must not swap a ranked pick for an arbitrary coding question.
@@ -1773,6 +1817,7 @@ async def test_legacy_branch_does_not_force_a_coding_question():
     assert frozen_version_ids.count("qv-a2") == 1
 
 
+@pytest.mark.live_llm(reason="LIVE: passed only through the real OPENAI_API_KEY in .env; needs a scripted LLM (tests/TRIAGE_2026-11-24.md)")
 @pytest.mark.asyncio
 async def test_one_question_with_two_mappings_yields_one_candidate():
     """A question mapped under several purposes must not be frozen twice."""
@@ -1816,6 +1861,7 @@ async def test_one_question_with_two_mappings_yields_one_candidate():
     assert sorted(frozen_version_ids) == ["qv-dup", "qv-other"]
 
 
+@pytest.mark.live_llm(reason="LIVE: passed only through the real OPENAI_API_KEY in .env; needs a scripted LLM (tests/TRIAGE_2026-11-24.md)")
 @pytest.mark.asyncio
 async def test_dynamic_plan_without_targets_locks_preset_only_queue():
     """B6: P1 emits READY with targets=[] when every requirement is not_applicable.
@@ -1853,3 +1899,128 @@ async def test_dynamic_plan_without_targets_locks_preset_only_queue():
         if "INSERT INTO interview_turns" in str(call.args[0])
     ]
     assert inserted == ["WARM_UP", "VALIDATE", "BEHAVIORAL"]
+
+
+def test_unreviewed_budget_is_zero_in_challenge_and_one_otherwise():
+    from src.modules.interviews.agents.planner.selection import unreviewed_budget
+
+    assert unreviewed_budget({"practiceTier": "challenge"}) == 0
+    assert unreviewed_budget({"practiceTier": "standard"}) == 1
+    assert unreviewed_budget({"practiceTier": "basic"}) == 1
+    assert unreviewed_budget({}) == 1
+    assert unreviewed_budget(None) == 1
+
+
+def test_demo_session_may_fill_every_technical_slot_with_generated_drafts(monkeypatch):
+    """Any IT CV-JD pair picked live must run even when the bank has no question for it."""
+    from src.core.config import get_settings
+    from src.modules.interviews.core.session_policy.demo_mode import DEMO_TECHNICAL_QUESTIONS
+    from src.modules.interviews.agents.planner.selection import unreviewed_budget
+
+    assert unreviewed_budget({"practiceTier": "challenge"}, demo=True) == DEMO_TECHNICAL_QUESTIONS
+    assert unreviewed_budget({"practiceTier": "standard"}, demo=True) == DEMO_TECHNICAL_QUESTIONS
+    monkeypatch.setattr(get_settings(), "demo_allow_unreviewed_generated", False)
+    assert unreviewed_budget({"practiceTier": "challenge"}, demo=True) == 0
+    monkeypatch.setattr(get_settings(), "interview_max_unreviewed_generated", 3)
+    assert unreviewed_budget({"practiceTier": "standard"}) == 3
+
+
+def test_limit_unreviewed_keeps_reviewed_and_order():
+    from src.modules.interviews.agents.planner.selection import limit_unreviewed
+
+    pool = [
+        candidate(question_version_id="broad", source="broader_skill"),
+        candidate(question_version_id="draft-1", source="generated_unreviewed"),
+        candidate(question_version_id="draft-2", source="generated_unreviewed"),
+        candidate(question_version_id="role", source="role"),
+    ]
+    kept, dropped = limit_unreviewed(pool, 1)
+    assert [c.question_version_id for c in kept] == ["broad", "draft-1", "role"]
+    assert dropped == 1
+    kept, dropped = limit_unreviewed(pool, 0)
+    assert [c.question_version_id for c in kept] == ["broad", "role"]
+    assert dropped == 2
+
+
+def _draft_only_selector_db(tier, concepts):
+    plan_result = MagicMock()
+    plan_result.mappings.return_value.one_or_none.return_value = {
+        "status": "READY",
+        "plan_payload": {
+            "policyVersion": "interview-planner-v1",
+            "difficulty": {"level": "advanced"},
+            "practiceTier": tier,
+        },
+    }
+    targets_result = MagicMock()
+    targets_result.mappings.return_value.all.return_value = [
+        {
+            "selection_rank": rank,
+            "taxonomy_version": "internal-2026.1",
+            "concept_id": concept,
+            "label": concept,
+            "importance": 1.0,
+            "target_question_count": 1,
+            "rationale": None,
+        }
+        for rank, concept in enumerate(concepts)
+    ]
+
+    async def execute(query, params=None):
+        if "SELECT status, plan_payload" in str(query):
+            return plan_result
+        if "FROM session_competency_targets" in str(query):
+            return targets_result
+        result = MagicMock()
+        result.mappings.return_value.all.return_value = []
+        return result
+
+    db = AsyncMock()
+    db.execute.side_effect = execute
+    return db
+
+
+def _patch_bank(monkeypatch, approved):
+    from src.modules.interviews.agents.planner import selection as question_selector
+
+    async def load_candidates(db, *, target, **kwargs):
+        if target["conceptId"] in approved:
+            return [candidate(question_version_id=f"{target['conceptId']}-approved")]
+        return []
+
+    async def fallback(db, *, target, **kwargs):
+        return [
+            candidate(question_version_id=f"{target['conceptId']}-draft", source="generated_unreviewed"),
+        ]
+
+    monkeypatch.setattr(question_selector, "_load_candidates", load_candidates)
+    monkeypatch.setattr(question_selector, "_fallback_candidates", fallback)
+
+
+@pytest.mark.live_llm(reason="LIVE: passed only through the real OPENAI_API_KEY in .env; needs a scripted LLM (tests/TRIAGE_2026-11-24.md)")
+@pytest.mark.asyncio
+async def test_challenge_tier_never_asks_an_unreviewed_draft(monkeypatch):
+    _patch_bank(monkeypatch, approved={"sql"})
+    db = _draft_only_selector_db("challenge", ["sql", "docker"])
+    result = await select_and_freeze_questions(
+        db=db, session_row={"id": "challenge-session", "plan_id": "plan", "locale": "en-US"}
+    )
+    assert result["generatedQuestionCount"] == 0
+    assert result["technicalQuestionCount"] == 1
+    [missing] = result["uncoveredTargets"]
+    assert missing["conceptId"] == "docker"
+    assert missing["reason"] == "unreviewed_not_allowed"
+
+
+@pytest.mark.live_llm(reason="LIVE: passed only through the real OPENAI_API_KEY in .env; needs a scripted LLM (tests/TRIAGE_2026-11-24.md)")
+@pytest.mark.asyncio
+async def test_other_tiers_ask_at_most_one_unreviewed_draft(monkeypatch):
+    _patch_bank(monkeypatch, approved={"sql"})
+    db = _draft_only_selector_db("standard", ["sql", "docker", "redis"])
+    result = await select_and_freeze_questions(
+        db=db, session_row={"id": "standard-session", "plan_id": "plan", "locale": "en-US"}
+    )
+    assert result["generatedQuestionCount"] == 1
+    assert result["technicalQuestionCount"] == 2
+    assert [t["conceptId"] for t in result["uncoveredTargets"]] == ["redis"]
+    assert result["uncoveredTargets"][0]["reason"] == "unreviewed_not_allowed"
