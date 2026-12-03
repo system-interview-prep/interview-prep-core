@@ -1601,15 +1601,20 @@ class DeterministicJobDescriptionParser:
                 else:
                     return val, None, "VND", period, neg_flag, line.strip()
 
-            # USD: "$1,000 - $2,000 / month", "1000 - 2000 usd"
+            # USD: "$1,000 - $2,000 / month", "1000 - 2000 usd", "800 – 1.900 USD/tháng"
             if "$" in lower_line or "usd" in lower_line:
+                # A number is digits with "," or "." thousands groups, or plain
+                # digits, and must end there: "\d{1,3}(?:,\d{3})*" used to stop
+                # after three digits, reading "$1000 - $2200" as 1000 to 220,
+                # which the canonical schema then rejected (min above max).
+                amount = r"(\d{1,3}(?:[.,]\d{3})+|\d+)(?![.,]?\d)"
                 m_usd = re.search(
-                    r"(?:\$|usd)?\s*(\d{1,3}(?:,\d{3})*|\d+)\s*(?:-|–|—|to)\s*(?:\$|usd)?\s*(\d{1,3}(?:,\d{3})*|\d+)\s*(?:usd|\$)?",
+                    rf"(?:\$|usd)?\s*{amount}\s*(?:-|–|—|to)\s*(?:\$|usd)?\s*{amount}\s*(?:usd|\$)?",
                     lower_line,
                 )
                 if m_usd:
-                    min_v = int(m_usd.group(1).replace(",", ""))
-                    max_v = int(m_usd.group(2).replace(",", ""))
+                    min_v = int(re.sub(r"[.,]", "", m_usd.group(1)))
+                    max_v = int(re.sub(r"[.,]", "", m_usd.group(2)))
                     period = "year" if "year" in lower_line or "năm" in lower_line else "month"
                     start = offset
                     end = offset + len(line)

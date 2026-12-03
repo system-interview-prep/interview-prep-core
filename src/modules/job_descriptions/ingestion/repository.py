@@ -297,6 +297,10 @@ class JobIngestionRepository:
                 fetched_at = :fetched_at,
                 listing_status = 'ACTIVE',
                 status = 'ACTIVE',
+                -- A posting that failed to parse when it was created stayed FAILED
+                -- after a later successful parse, because only the insert wrote these.
+                processing_status = :processing_status,
+                error = :error,
                 keywords = :keywords,
                 requirements = :requirements,
                 description = :description,
@@ -334,6 +338,8 @@ class JobIngestionRepository:
                 "posted_at": candidate.posted_at,
                 "last_seen_at": now_dt,
                 "fetched_at": now_dt,
+                "processing_status": "DONE" if parsed else "FAILED",
+                "error": None if parsed else "Parser produced no structured data",
                 "keywords": keywords,
                 "requirements": requirements_text,
                 "description": plain_text,
