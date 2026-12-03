@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 # 11: soft-signal lines ("năng động, sáng tạo") no longer score; they drop to
 # context like the other lines a CV cannot evidence. Entries written before
 # this carry a fit score lowered by requirements nobody could meet.
-CACHE_VERSION = "11"
+CACHE_VERSION = "12"
 # Taxonomy aliases and embeddings live outside the request; refresh eventually.
 MAX_AGE = timedelta(days=30)
 

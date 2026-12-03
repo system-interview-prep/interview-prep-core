@@ -241,7 +241,8 @@ class RequirementResult(CanonicalModel):
 
     @model_validator(mode="after")
     def requirement_evidence_is_concept_union(self) -> "RequirementResult":
-        if self.status in {"met", "unknown"} and not self.evidence_refs:
+        uncited_search_gap = self.status == "unknown" and self.reason_code == "requirement_not_evidenced"
+        if self.status in {"met", "unknown"} and not self.evidence_refs and not uncited_search_gap:
             raise ValueError(f"{self.status} requirement results must cite CV evidence")
         if not set(self.evidence_sources).issubset(set(self.evidence_refs)):
             raise ValueError("evidenceSources keys must appear in evidenceRefs")
@@ -256,7 +257,11 @@ class RequirementResult(CanonicalModel):
             if self.evidence_refs != expected:
                 raise ValueError("evidenceRefs must be the ordered union of conceptResults evidenceRefs")
         if self.status == "unknown" and not self.evidence_explanation:
-            self.evidence_explanation = "CV có bằng chứng liên quan nhưng chưa đủ rõ để xác nhận yêu cầu."
+            self.evidence_explanation = (
+                "CV có bằng chứng liên quan nhưng chưa đủ rõ để xác nhận yêu cầu."
+                if self.evidence_refs
+                else "Chưa tìm thấy đoạn CV xác nhận yêu cầu. Cần thêm thông tin để đánh giá."
+            )
         if self.status == "not_met" and not self.evidence_refs and not self.evidence_explanation:
             self.evidence_explanation = "Không tìm thấy nội dung đáp ứng yêu cầu trong CV hiện tại."
         return self

@@ -142,6 +142,7 @@ MATCHING_EVENT_STAGES: dict[str, str] = {
     "targeted_reparse_skipped": "reparse",
     "requirements_evaluated": "requirements",
     "semantic_scored": "semantic",
+    "semantic_coverage_diagnostics": "semantic",
     "match_scored": "scoring",
     "cache_write_completed": "cache_write",
     "match_completed": "done",

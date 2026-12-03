@@ -79,7 +79,7 @@ def _carries_structured_detail(requirement: JobRequirement) -> bool:
 # back without re-parsing: without a new version there is no way to tell a
 # stored parse that predates this fix from one that followed it, and therefore
 # no way to target a backfill.
-PARSER_VERSION = "hybrid-jd-v6"
+PARSER_VERSION = "hybrid-jd-v7"
 
 
 def _near_duplicate_claim(left: str, right: str) -> bool:

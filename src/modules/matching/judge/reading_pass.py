@@ -61,15 +61,32 @@ def select_candidates(
     """
 
     query = requirement_text(requirement)
+    scope = f"matching-requirement:{requirement.requirement_id}"
     document = [
         span
         for span in resume.evidence
         if span.evidence_source == "document" and span.section not in _PRIVATE_SECTIONS
+        and not (span.source_block_id or "").startswith("matching-requirement:")
     ]
+    recovered = [
+        span for span in resume.evidence
+        if span.evidence_source == "document"
+        and span.section == "raw_text_llm_retrieval"
+        and span.source_block_id == scope
+    ][:max(1, top_k // 2) if top_k else 0]
     preferred = [span for span in document if span.section in sections]
+
+    # A single requirement can be evidenced across nearby bullets in a project or job.
+    def rank(span: EvidenceSpan) -> tuple[bool, float, int, str]:
+        near_recovered = span.section in {"employment", "projects"} and any(
+            max(0, span.char_start - hit.char_end, hit.char_start - span.char_end) <= 220
+            for hit in recovered
+        )
+        return (not near_recovered, -bm25_similarity(query, span.text), span.char_start, span.evidence_id)
+
     ranked = sorted(
         (span for span in document if span.section not in sections),
-        key=lambda span: (-bm25_similarity(query, span.text), span.char_start, span.evidence_id),
+        key=rank,
     )
     answers = [
         span
@@ -77,7 +94,7 @@ def select_candidates(
         if span.evidence_source == "candidate_self_report"
         and span.source_requirement_id == requirement.requirement_id
     ]
-    return [*answers, *preferred, *ranked[:top_k]]
+    return [*answers, *preferred, *recovered, *ranked[:top_k - len(recovered)]]
 
 
 def default_judge(settings: Settings | None = None) -> GroundedJudge | None:

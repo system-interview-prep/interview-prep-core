@@ -1334,11 +1334,8 @@ class MatchingFacade:
     ) -> tuple[FactorResult, str | None, str | None]:
         """Score the pair by the share of its needs the CV answers.
 
-        Each requirement is scored against each passage by the same two halves
-        in the same proportion as before, only at a smaller grain, and the
-        assignment between them is settled under a budget. What the pair scores
-        then depends on which needs are answered rather than on how many terms
-        the posting happens to contain.
+        Each requirement is scored against CV passages on the available
+        lexical and dense signals, then evidence is assigned under a budget.
         """
         requirements = [
             ScoredRequirement(
@@ -1351,13 +1348,14 @@ class MatchingFacade:
         spans = [
             ScoredSpan(evidence_id=item.evidence_id, text=item.text)
             for item in payload.resume.evidence
-            if item.text
+            if item.text and not (item.source_block_id or "").startswith("matching-requirement:")
         ]
 
+        mode = payload.matching_policy.semantic_mode
         vectors: dict[str, list[float]] = {}
         embedding_outcome: str | None = None
         warning: str | None = None
-        if payload.matching_policy.semantic_mode != "sparse_only":
+        if mode != "sparse_only" and requirements and spans:
             texts = sorted({item.text for item in requirements if item.text.strip()} | {
                 item.text for item in spans
             })
@@ -1374,6 +1372,9 @@ class MatchingFacade:
             except Exception as exc:  # noqa: BLE001 - a missing half is reported, not raised
                 vectors = {}
                 embedding_outcome = "disabled" if "disabled" in str(exc).lower() else "error"
+                if mode == "dense_only":
+                    factor, warning = self._unknown_semantic(policy_weight, "semantic_scorer_unavailable")
+                    return factor, warning, embedding_outcome
                 warning = "semantic_dense_provider_fallback_to_sparse"
 
         def dense(left: str, right: str) -> float | None:
@@ -1381,10 +1382,15 @@ class MatchingFacade:
                 return None
             return cosine_similarity(vectors[left], vectors[right])
 
+        def sparse(left: str, right: str) -> float | None:
+            if mode == "dense_only":
+                return None
+            return bm25_similarity(left, right, reference_length=40.0)
+
         result = score_by_coverage(
             requirements,
             spans,
-            sparse_similarity=lambda left, right: bm25_similarity(left, right, reference_length=40.0),
+            sparse_similarity=sparse,
             dense_similarity=dense if vectors else None,
             bm25_weight=payload.matching_policy.bm25_weight,
         )
@@ -1392,6 +1398,13 @@ class MatchingFacade:
             return (
                 *self._unknown_semantic(policy_weight, "semantic_input_not_evidenced"),
                 embedding_outcome,
+            )
+        if run_tracking.active_run() is not None:
+            run_tracking.emit(
+                "semantic_coverage_diagnostics",
+                best_pair_similarity=result.best_pair_similarity,
+                accepted_pair_count=len(result.similarity),
+                answered_requirement_count=len(result.answered_requirement_ids),
             )
         return (
             FactorResult(

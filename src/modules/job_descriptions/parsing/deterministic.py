@@ -323,7 +323,7 @@ def requirement_list_is_disjunctive(text: str) -> bool:
     return bool(_DISJUNCTIVE_LIST_RE.search(_fold_for_grouping(text)))
 
 
-PARSER_VERSION = "deterministic-jd-v5"
+PARSER_VERSION = "deterministic-jd-v6"
 _HEADERS = {
     "requirements": {
         "requirements",
@@ -365,6 +365,8 @@ _HEADERS = {
         "ky nang can co",
     },
     "preferred": {
+        "yeu cau uu tien",
+        "tieu chi uu tien",
         "preferred",
         "nice to have",
         "nice to haves",
@@ -440,6 +442,8 @@ def _lines(text: str) -> list[tuple[int, str]]:
 def _heading(line: str) -> str | None:
     line = re.sub(r"^(?:[-•o#*]+\s*)+", "", line).rstrip(":").strip()
     key = _key(line)
+    if any(key == value or key.startswith(f"{value} ") for value in _HEADERS["preferred"]):
+        return "preferred"
     # Recruitment posts commonly decorate a heading (e.g. "Yêu cầu ứng tuyển"
     # or "Quyền lợi dành cho bạn").  Match the known heading as a complete
     # leading phrase, never as an arbitrary substring in normal prose.
@@ -587,7 +591,14 @@ def section_ranges_all(text: str, kind: str) -> list[tuple[int, int]]:
     discards the other block's requirements entirely.
     """
     headings: list[tuple[int, str]] = []
-    for offset, (section_kind, by_keyword) in _section_headings(text).items():
+    detected = _section_headings(text)
+    preferred_only = kind == "requirements" and all(
+        section_kind != "requirements" for section_kind, _ in detected.values()
+    )
+    for offset, (section_kind, by_keyword) in detected.items():
+        if section_kind == "preferred" and preferred_only:
+            headings.append((offset, "requirements"))
+            continue
         if section_kind == "preferred" or (
             by_keyword and headings and headings[-1][1] == section_kind
         ):
@@ -618,14 +629,46 @@ def _ranges(text: str) -> dict[str, tuple[int, int]]:
         # must review, so retain the last occurrence.
         if kind in {"requirements", "responsibilities", "benefits"}:
             result[kind] = (start, headings[index + 1][0] if index + 1 < len(headings) else len(text))
+    if "requirements" not in result:
+        preferred_ranges = section_ranges_all(text, "requirements")
+        if preferred_ranges:
+            result["requirements"] = preferred_ranges[-1]
     return result
 
 
 def _bullet(line: str) -> tuple[int, str] | None:
-    match = re.match(r"\s*(?:[-•o*]+\s*)+(?P<value>.+?)\s*$", line)
+    match = re.match(r"(?s)\s*(?:(?:[-•o*]+\s*)+|\d{1,3}[.)][ \t\r\n]+)(?P<value>.+?)\s*$", line)
     if not match or not (value := match.group("value").strip()):
         return None
     return match.start("value"), value
+
+
+_NUMBERED_ITEM = re.compile(r"^\d{1,3}[.)](?:\s|$)")
+
+
+def _requirement_lines(text: str) -> list[tuple[int, str]]:
+    """Join numbered PDF items while keeping offsets into the source text."""
+    result: list[tuple[int, str]] = []
+    for offset, line in _lines(text):
+        if result and line and _NUMBERED_ITEM.match(result[-1][1]):
+            start, previous = result[-1]
+            marker_only = _bullet(previous) is None
+            wrapped = (
+                not previous.endswith((".", "!", "?", ":", ";"))
+                and (line[0].islower() or len(previous.splitlines()[-1]) >= 65)
+            )
+            if (
+                (marker_only or wrapped)
+                and not _bullet(line)
+                and not _NUMBERED_ITEM.match(line)
+                and not _heading(line)
+                and not line.endswith(":")
+            ):
+                end = offset + len(line)
+                result[-1] = (start, text[start:end])
+                continue
+        result.append((offset, line))
+    return result
 
 
 def _nearest_nonempty(lines: list[tuple[int, str]], index: int, step: int) -> str | None:
@@ -822,7 +865,7 @@ class DeterministicJobDescriptionParser:
         doc_negated_topics = _extract_negated_topics(source.text)
         section_headings = _section_headings(source.text)
 
-        lines = _lines(source.text[start:end])
+        lines = _requirement_lines(source.text[start:end])
         for line_index, (offset, line) in enumerate(lines):
             heading_kind, by_keyword = section_headings.get(start + offset, (_heading(line), False))
             forced_preferred = False
@@ -840,6 +883,8 @@ class DeterministicJobDescriptionParser:
                 priority = "must_have"
                 continue
             if _NON_REQUIREMENT_LINE.fullmatch(_bullet(line)[1] if _bullet(line) else line):
+                continue
+            if _NUMBERED_ITEM.fullmatch(line):
                 continue
             section_key = _key(re.sub(r"^(?:[-â€¢o#*]+\s*)+", "", line).rstrip(": ").strip())
             if section_key in {"experience", "work experience", "minimum qualifications"}:
