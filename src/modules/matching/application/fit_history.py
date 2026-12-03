@@ -23,6 +23,7 @@ async def save_latest_fit(db: AsyncSession, *, user_id: str, result: MatchResult
     if total == 0:
         return None
     attempt_id = uuid4()
+    result.fit_attempt_id = str(attempt_id)
 
     await db.execute(
         text(
@@ -61,16 +62,93 @@ async def save_latest_fit(db: AsyncSession, *, user_id: str, result: MatchResult
     return str(attempt_id)
 
 
-async def persist_candidate_fit(db: AsyncSession, *, user: dict, result: MatchResult) -> str | None:
-    """Save candidate-owned assessments without letting persistence break scoring."""
+async def persist_candidate_fit(
+    db: AsyncSession,
+    *,
+    user: dict,
+    result: MatchResult,
+    fit_attempt_id: str | None = None,
+    update_existing: bool = False,
+    require_existing: bool = False,
+) -> str | None:
+    """Create a new assessment, or update its existing row after clarification."""
     if "ADMIN" in (user.get("roles") or []):
         return None
+    if update_existing and not fit_attempt_id:
+        # Clarifications without a recorded matching run must not manufacture
+        # a history entry. A new entry is created only by a fresh match.
+        return None
     try:
+        if update_existing:
+            updated_id = await update_candidate_fit_attempt(
+                db,
+                user_id=str(user["sub"]),
+                result=result,
+                attempt_id=fit_attempt_id or "",
+            )
+            if require_existing and updated_id is None:
+                raise ValueError("The matching attempt could not be updated")
+            return updated_id
         return await save_latest_fit(db, user_id=str(user["sub"]), result=result)
-    except Exception:  # noqa: BLE001 - fit persistence must not fail a completed assessment
+    except Exception:  # noqa: BLE001 - new-match history is best effort; rescore updates can be strict
         await db.rollback()
         logger.exception("Could not persist candidate CV–JD fit history")
+        if require_existing:
+            raise
         return None
+
+
+async def update_candidate_fit_attempt(
+    db: AsyncSession, *, user_id: str, result: MatchResult, attempt_id: str
+) -> str | None:
+    """Update the snapshot for an existing assessment after clarification."""
+    met, total = fit_counts(result)
+    if total == 0:
+        return None
+
+    # Keep the identity attached to the result, so any snapshot opened later
+    # continues to resolve to this same assessment and its clarification data.
+    result.fit_attempt_id = attempt_id
+    updated = await db.execute(
+        text(
+            "UPDATE candidate_job_fit_attempts SET "
+            "met = :met, total = :total, analyzed_at = now(), "
+            "result_snapshot = CAST(:result_snapshot AS jsonb) "
+            "WHERE id = :attempt_id AND user_id = :user_id "
+            "AND job_id = :job_id AND cv_id = :cv_id"
+        ),
+        {
+            "attempt_id": attempt_id,
+            "user_id": user_id,
+            "job_id": result.job_id,
+            "cv_id": result.resume_id,
+            "met": met,
+            "total": total,
+            "result_snapshot": json.dumps(result.model_dump(mode="json", by_alias=True)),
+        },
+    )
+    if updated.rowcount != 1:
+        return None
+
+    await db.execute(
+        text(
+            "INSERT INTO candidate_job_fit_history "
+            "(user_id, job_id, cv_id, met, total, analyzed_at, updated_at) "
+            "VALUES (:user_id, :job_id, :cv_id, :met, :total, now(), now()) "
+            "ON CONFLICT (user_id, job_id) DO UPDATE SET "
+            "cv_id = EXCLUDED.cv_id, met = EXCLUDED.met, total = EXCLUDED.total, "
+            "analyzed_at = now(), updated_at = now()"
+        ),
+        {
+            "user_id": user_id,
+            "job_id": result.job_id,
+            "cv_id": result.resume_id,
+            "met": met,
+            "total": total,
+        },
+    )
+    await db.commit()
+    return attempt_id
 
 
 async def list_latest_fits(db: AsyncSession, *, user_id: str) -> list[dict[str, object]]:

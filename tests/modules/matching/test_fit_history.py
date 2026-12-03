@@ -25,7 +25,7 @@ class _FakeDb:
             all=lambda: self.rows,
             first=lambda: self.rows[0] if self.rows else None,
         )
-        return SimpleNamespace(mappings=lambda: mappings)
+        return SimpleNamespace(mappings=lambda: mappings, rowcount=1)
 
     async def commit(self):
         self.committed = True
@@ -35,9 +35,14 @@ def _result(statuses):
     result = SimpleNamespace(
         resume_id="cv-1",
         job_id="job-1",
+        fit_attempt_id=None,
         requirement_results=[SimpleNamespace(status=status) for status in statuses],
     )
-    result.model_dump = lambda **_: {"resumeId": "cv-1", "jobId": "job-1"}
+    result.model_dump = lambda **_: {
+        "resumeId": "cv-1",
+        "jobId": "job-1",
+        "fitAttemptId": result.fit_attempt_id,
+    }
     return result
 
 
@@ -61,7 +66,9 @@ async def test_save_latest_fit_appends_attempt_and_upserts_account_scoped_summar
     assert attempt_params["met"] == 1
     assert attempt_params["total"] == 2
     assert attempt_params["id"]
-    assert attempt_params["result_snapshot"] == '{"resumeId": "cv-1", "jobId": "job-1"}'
+    assert attempt_params["result_snapshot"] == (
+        f'{{"resumeId": "cv-1", "jobId": "job-1", "fitAttemptId": "{saved}"}}'
+    )
     summary_sql, params = db.calls[1]
     assert "ON CONFLICT (user_id, job_id) DO UPDATE" in summary_sql
     assert params == {
@@ -71,6 +78,36 @@ async def test_save_latest_fit_appends_attempt_and_upserts_account_scoped_summar
         "met": 1,
         "total": 2,
     }
+
+
+@pytest.mark.asyncio
+async def test_rescore_updates_the_existing_attempt_without_appending_history() -> None:
+    from src.modules.matching.application.fit_history import persist_candidate_fit
+
+    db = _FakeDb()
+    result = _result(["met", "met", "not_met"])
+    attempt_id = "existing-attempt"
+
+    saved = await persist_candidate_fit(
+        db,
+        user={"sub": "user-a", "roles": []},
+        result=result,
+        fit_attempt_id=attempt_id,
+        update_existing=True,
+        require_existing=True,
+    )
+
+    assert saved == attempt_id
+    assert result.fit_attempt_id == attempt_id
+    assert len(db.calls) == 2
+    attempt_sql, attempt_params = db.calls[0]
+    assert "UPDATE candidate_job_fit_attempts SET" in attempt_sql
+    assert "INSERT INTO candidate_job_fit_attempts" not in attempt_sql
+    assert attempt_params["attempt_id"] == attempt_id
+    assert attempt_params["met"] == 2
+    assert attempt_params["total"] == 3
+    assert '"fitAttemptId": "existing-attempt"' in attempt_params["result_snapshot"]
+    assert "ON CONFLICT (user_id, job_id) DO UPDATE" in db.calls[1][0]
 
 
 @pytest.mark.asyncio

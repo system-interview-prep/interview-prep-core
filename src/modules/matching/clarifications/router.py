@@ -299,7 +299,14 @@ async def rescore_after_clarifications_by_ids(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=safe_detail(exc)) from exc
         run_tracking.emit_match_completed(result.final_match_result)
-    await persist_candidate_fit(db, user=user, result=result.final_match_result)
+    await persist_candidate_fit(
+        db,
+        user=user,
+        result=result.final_match_result,
+        fit_attempt_id=payload.fit_attempt_id,
+        update_existing=True,
+        require_existing=bool(payload.fit_attempt_id),
+    )
     await storage.save_answers(
         db,
         user=user,
