@@ -58,7 +58,7 @@ Sao chép `.env` đang dùng thành `.env.production` (file này không commit; 
 | Biến | Giá trị production |
 |---|---|
 | `JWT_SECRET` | Chuỗi ngẫu nhiên mới, **ít nhất 32 ký tự**. Thiếu thì deploy dừng ngay. |
-| `QUESTION_BANK_SEED_ENABLED` | `true`. Nếu không, ngân hàng câu hỏi rỗng và mọi buổi phỏng vấn trả 409. |
+| `QUESTION_BANK_SEED_ENABLED` | Stack production tự đặt `true` cho API. Khi API khởi động, seed thêm câu hỏi curated và JD mẫu còn thiếu theo cách idempotent; không cần đặt biến này trong SSM `.env`. |
 | `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | Tài khoản admin đầu tiên. Đặt mật khẩu mạnh, khác mật khẩu lúc dev. |
 | `OPENAI_API_KEY`, `R2_*`, `LIVEKIT_*`, `ELEVENLABS_*`, `MINERU_*`, `PADDLEOCR_*`, `TYPESAFE_*` | Giữ như đang dùng. |
 | `VOICE_LAB_ENABLED` | `true` nếu bật phỏng vấn voice/video. |
