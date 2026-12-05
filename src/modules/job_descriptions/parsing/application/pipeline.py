@@ -13,8 +13,10 @@ from src.modules.user_cvs.facade import DocumentArtifacts, SourceDocument
 class JobDescriptionDocument:
     upload_id: str
     filename: str
-    storage_key: str
+    storage_key: str | None
     checksum: str
+    candidate_source: bytes | None = None
+    content_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -102,14 +104,28 @@ class JobDescriptionParsingPipeline:
             trace_event("jd_parser", "not_claimed", upload_id=upload_id)
             return JobDescriptionPipelineResult(status="not_claimed", upload_id=upload_id)
         try:
-            content = self._storage.read(document.storage_key)
+            content = document.candidate_source
+            private = content is not None
+            if content is None:
+                if not document.storage_key:
+                    raise ValueError("Missing job description source")
+                content = self._storage.read(document.storage_key)
             trace_event("jd_parser", "extraction_started", upload_id=document.upload_id, bytes=len(content))
-            artifacts = await self._extractor.extract(content, document.filename, document.upload_id)
+            if private and document.content_type == "text/plain":
+                artifacts = DocumentArtifacts(
+                    markdown=content.decode("utf-8"),
+                    extractor_version="plain-text-v1",
+                )
+                provider_name = "plain-text"
+            else:
+                artifacts = await self._extractor.extract(content, document.filename, document.upload_id)
+                provider_name = str(getattr(self._extractor, "provider_name", "mineru"))
             if not artifacts.markdown.strip() and not artifacts.content_list:
                 raise ValueError("document extractor returned no content")
-            provider_name = str(getattr(self._extractor, "provider_name", "mineru"))
-            artifact_key = f"{document.storage_key}.artifacts/{document.checksum}/{provider_name}.json"
-            self._storage.write_json(artifact_key, artifacts.as_dict())
+            artifact_key = None
+            if not private:
+                artifact_key = f"{document.storage_key}.artifacts/{document.checksum}/{provider_name}.json"
+                self._storage.write_json(artifact_key, artifacts.as_dict())
             source = self._source_builder(
                 artifacts,
                 document_id=document.upload_id,
@@ -130,6 +146,8 @@ class JobDescriptionParsingPipeline:
             parsed = (
                 await parsed_or_awaitable if inspect.isawaitable(parsed_or_awaitable) else parsed_or_awaitable
             )
+            if private and (not parsed.requirements or not parsed.evidence):
+                raise ValueError("No grounded job requirements found")
             parse_source = f"{provider_name}+{parsed.parsing.parser_version}"
             await self._repository.complete(
                 document,

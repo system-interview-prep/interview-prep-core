@@ -80,7 +80,7 @@ async def _resolve_match_request(
     try:
         resume = await resolve_resume(db, payload.candidate_id, owner_id=resume_owner_scope(user))
         which = "job"
-        job = await resolve_job(db, payload.job_id)
+        job = await resolve_job(db, payload.job_id, viewer_id=user["sub"])
     except Exception as exc:
         http_status, reason = run_tracking.input_failure_reason(which, exc)
         run_tracking.emit(

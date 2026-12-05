@@ -16,9 +16,10 @@ class SqlAlchemyJobDescriptionParseRepository:
                 "SET status = 'PARSING', processing_status = 'PROCESSING', "
                 "error = NULL, updated_at = now() "
                 # Stale PARSING = a worker died mid-task; let the redelivered task take over.
-                "WHERE id = :id AND item_type = 'JD_UPLOAD' AND (status IN ('PENDING', 'FAILED') "
+                "WHERE id = :id AND item_type IN ('JD_UPLOAD', 'CANDIDATE_JD') "
+                "AND (status IN ('PENDING', 'FAILED') "
                 "OR (status = 'PARSING' AND updated_at < now() - interval '15 minutes')) "
-                "RETURNING id, filename, storage_key, checksum"
+                "RETURNING id, filename, storage_key, checksum, candidate_source, content_type"
             ),
             {"id": upload_id},
         )
@@ -32,6 +33,8 @@ class SqlAlchemyJobDescriptionParseRepository:
             filename=row["filename"],
             storage_key=row["storage_key"],
             checksum=row["checksum"],
+            candidate_source=row.get("candidate_source"),
+            content_type=row.get("content_type"),
         )
 
     async def complete(
@@ -48,12 +51,16 @@ class SqlAlchemyJobDescriptionParseRepository:
                 "SET status = 'DONE', processing_status = 'DONE', "
                 "raw_text = :raw_text, "
                 "description = :raw_text, structured_data = CAST(:structured_data AS jsonb), "
+                "title = CASE WHEN item_type = 'CANDIDATE_JD' "
+                "THEN COALESCE(NULLIF(:title, ''), filename) ELSE title END, "
+                "candidate_source = NULL, "
                 "parse_source = :parse_source, updated_at = now() "
-                "WHERE id = :id AND item_type = 'JD_UPLOAD'"
+                "WHERE id = :id AND item_type IN ('JD_UPLOAD', 'CANDIDATE_JD') AND status = 'PARSING'"
             ),
             {
                 "id": document.upload_id,
                 "raw_text": raw_text,
+                "title": (parsed.job_title or "").strip()[:512],
                 "structured_data": parsed.model_dump_json(by_alias=True),
                 "parse_source": parse_source,
             },
@@ -68,7 +75,7 @@ class SqlAlchemyJobDescriptionParseRepository:
             text(
                 "UPDATE job_descriptions "
                 "SET status = 'PENDING', processing_status = 'PENDING', error = NULL, updated_at = now() "
-                "WHERE id = :id AND item_type = 'JD_UPLOAD' AND status = 'PARSING'"
+                "WHERE id = :id AND item_type IN ('JD_UPLOAD', 'CANDIDATE_JD') AND status = 'PARSING'"
             ),
             {"id": upload_id},
         )
@@ -80,7 +87,8 @@ class SqlAlchemyJobDescriptionParseRepository:
                 "UPDATE job_descriptions "
                 "SET status = 'FAILED', processing_status = 'FAILED', "
                 "error = :error, updated_at = now() "
-                "WHERE id = :id AND item_type = 'JD_UPLOAD'"
+                "WHERE id = :id AND (item_type = 'JD_UPLOAD' OR "
+                "(item_type = 'CANDIDATE_JD' AND status IN ('PENDING', 'PARSING')))"
             ),
             {"id": upload_id, "error": error},
         )

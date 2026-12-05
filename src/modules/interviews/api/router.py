@@ -57,6 +57,7 @@ from src.modules.interviews.agents.planner.selection import (
     QuestionUnavailableError,
     read_frozen_turns,
 )
+from src.modules.job_descriptions.access import job_access_condition
 from src.modules.matching.facade import get_candidate_fit_attempt
 from src.modules.matching.schemas import MatchResult
 
@@ -258,12 +259,10 @@ async def _validate_context(
     if resume is None:
         raise HTTPException(status_code=404, detail="CV not found")
 
-    job_filters = ["id = :id", "item_type = 'JOB_DESCRIPTION'"]
-    if "ADMIN" not in user.get("roles", []):
-        job_filters.append("listing_status = 'ACTIVE'")
+    allowed_job = job_access_condition(allow_inactive_catalog="ADMIN" in user.get("roles", []))
     job = await db.scalar(
-        text("SELECT 1 FROM job_descriptions WHERE " + " AND ".join(job_filters)),
-        {"id": job_id},
+        text("SELECT 1 FROM job_descriptions WHERE id = :id AND " + allowed_job),
+        {"id": job_id, "viewer_id": user_id},
     )
     if job is None:
         raise HTTPException(status_code=404, detail="Job description not found")

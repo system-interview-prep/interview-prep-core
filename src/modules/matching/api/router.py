@@ -224,7 +224,7 @@ async def _match_ids_in_run(
     try:
         resume = await _resolve_resume(db, cv_id, owner_id=resume_owner_scope(user))
         which = "job"
-        job = await _resolve_job(db, job_id)
+        job = await _resolve_job(db, job_id, viewer_id=user["sub"])
     except Exception as exc:
         http_status, reason = run_tracking.input_failure_reason(which, exc)
         run_tracking.emit(
