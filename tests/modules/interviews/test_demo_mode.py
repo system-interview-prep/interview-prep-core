@@ -6,15 +6,15 @@ from uuid import uuid4
 import pytest
 
 from src.modules.interviews.core.session_policy.demo_mode import DEMO_OVERTIME_GRACE_SECONDS, is_demo_duration
-from src.modules.interviews.core.conversation.turn_engine import InterviewCoreEngine
+from src.modules.interviews.agents.interviewer.engine import InterviewCoreEngine
 from src.modules.interviews.core.contracts.interview import (
     CandidateTurnInput,
     InterviewStage,
     SessionExitReason,
     TurnAction,
 )
-from src.modules.interviews.planning.planner import _CandidateTarget, _demo_targets, _question_budget
-from src.modules.interviews.planning.question_selector import _technical_stage
+from src.modules.interviews.agents.planner.planner import _CandidateTarget, _demo_targets, _question_budget
+from src.modules.interviews.agents.planner.selection import _technical_stage
 from src.modules.user_cvs.schemas import TaxonomyRef
 
 

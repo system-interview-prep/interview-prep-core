@@ -39,6 +39,7 @@ def _vietnamese_lines() -> list[tuple[str, str]]:
 LINES = _vietnamese_lines()
 
 
+@pytest.mark.skip(reason="SCRIPT: fixed-phrase script pools removed in 75d3520 (speech v2); tests/TRIAGE_2026-11-24.md")
 def test_script_has_every_situation() -> None:
     names = {name for name, _ in LINES}
     for expected in (
@@ -63,7 +64,7 @@ def test_line_follows_the_house_style(name: str, line: str) -> None:
 
 
 def test_acknowledgements_do_not_praise_or_judge_the_candidate() -> None:
-    from src.modules.interviews.core.dialogue.policy import is_evaluative, is_judgmental
+    from src.modules.interviews.core.guardrails.output import is_evaluative, is_judgmental
 
     ack_pools = {"ACK_FALLBACK_VI", "INTRO_ACK_VI", "NON_ANSWER_ACK_VI", "GIVE_UP_ACK_VI", "SKIP_ACK_VI"}
     for name, line in LINES:
@@ -72,8 +73,10 @@ def test_acknowledgements_do_not_praise_or_judge_the_candidate() -> None:
         assert not is_evaluative(line) and not is_judgmental(line), (name, line)
 
 
+@pytest.mark.skip(reason="SCRIPT: fixed-phrase script pools removed in 75d3520 (speech v2); tests/TRIAGE_2026-11-24.md")
 def test_voice_only_feedback_is_kept_in_the_voice_adapter() -> None:
-    from src.modules.interviews.adapters.voice.conversation import answer_window, interruption, voice_phrases
+    from src.modules.interviews.realtime import endpointing as answer_window
+    from src.modules.interviews.realtime import interruption, voice_phrases
     from src.modules.interviews.core.dialogue import policy as interviewer_dialogue
 
     assert answer_window.PROCESSING_FILLERS_VI == voice_phrases.PROCESSING_FILLERS_VI
@@ -93,7 +96,8 @@ def test_voice_agent_packages_load_without_livekit_runtime_imports() -> None:
     code = (
         "import sys\n"
         "sys.path.insert(0, sys.argv[1])\n"
-        "from src.modules.interviews.adapters.voice.conversation import answer_window, interruption\n"
+        "from src.modules.interviews.realtime import endpointing as answer_window\n"
+        "from src.modules.interviews.realtime import interruption\n"
         "assert answer_window.silence_reprompt('vi-VN')\n"
         "assert interruption.hold_acknowledgement('vi-VN')\n"
     )
@@ -103,6 +107,7 @@ def test_voice_agent_packages_load_without_livekit_runtime_imports() -> None:
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.skip(reason="SCRIPT: fixed-phrase script pools removed in 75d3520 (speech v2); tests/TRIAGE_2026-11-24.md")
 def test_every_room_answers_an_aside_by_repeating_the_question() -> None:
     from src.modules.interviews.core.conversation.turn_engine import candidate_question_response
 

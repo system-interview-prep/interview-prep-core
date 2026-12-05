@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import lru_cache
 
 from src.core.trace_logging import trace_event
@@ -172,6 +172,12 @@ _INCONCLUSIVE_ABSENCE_CONFIDENCE = 0.2
 # well enough to conclude absence".  Such a finding is reported and scored, but
 # it may not by itself disqualify a candidate; it routes the pair to review.
 _INCONCLUSIVE_ABSENCE_REASON_CODES = frozenset({"skill_evidence_missing"})
+# A "met" the candidate asserted about themselves and nobody has checked.
+# It counts where a met counts - the requirement is no longer an open question
+# and the coverage factors read it as answered - but it is not a reading of the
+# CV, so it may not be the thing that carries a must-have past the gate. A
+# must-have resting on one goes to a human instead of clearing itself.
+_SELF_REPORT_MET_REASON_CODES = frozenset({"candidate_self_report_meets_requirement"})
 
 
 def _fold(value: str | None) -> str:
@@ -316,12 +322,15 @@ class MatchingFacade:
         payload: MatchRequest,
         *,
         requirement_overrides: dict[str, RequirementResult] | None = None,
+        clarification_prompts: Mapping[str, str] | None = None,
     ) -> MatchResult:
         payload = payload.model_copy(
             update={"resume": reparse_partial_resume(payload.resume, payload.job)}
         )
         started = time.perf_counter()
-        requirements = self._evaluate_requirements(payload.resume, payload.job)
+        requirements = self._evaluate_requirements(
+            payload.resume, payload.job, clarification_prompts=clarification_prompts
+        )
         requirements = self._apply_requirement_overrides(requirements, requirement_overrides)
         self._trace_requirements(payload, requirements, requirement_overrides, started)
         eligibility = self._eligibility(payload, requirements)
@@ -461,14 +470,20 @@ class MatchingFacade:
         return [span for span in resume.evidence if span.evidence_id in cited]
 
     @staticmethod
-    def _evaluate_requirements(resume: CanonicalResume, job: CanonicalJob) -> list[RequirementResult]:
+    def _evaluate_requirements(
+        resume: CanonicalResume,
+        job: CanonicalJob,
+        *,
+        clarification_prompts: Mapping[str, str] | None = None,
+    ) -> list[RequirementResult]:
         document_evidence = [
             item for item in resume.evidence if item.evidence_source == "document"
         ]
         # The judge reads every unresolved requirement once, up front, so the
         # evaluators below stay synchronous and see a fixed set of readings.
-        # None unless Settings.matching_judge_enabled.
-        readings = build_reading_set(resume, job)
+        # None unless Settings.matching_judge_enabled.  The prompts exist only
+        # on the clarification rescore; a first-pass match passes none.
+        readings = build_reading_set(resume, job, clarification_prompts=clarification_prompts)
         results: list[RequirementResult] = []
         for requirement in job.requirements:
             # A line a CV cannot answer must not be answered. Gating already
@@ -885,10 +900,25 @@ class MatchingFacade:
             if result.status == "not_met"
             and result.reason_code in _INCONCLUSIVE_ABSENCE_REASON_CODES
         ]
+        # Provenance decides, not the reason code alone.  The judge files a
+        # ``met`` it reached from the candidate's own answer under its usual
+        # code, ``requirement_judged_satisfied``, and that code is not in the
+        # set - so a must-have resting on an unverified reply went straight
+        # through the gate it was meant to stop at.  The sources map already
+        # names the answer; the gate reads it.
+        self_reported = [
+            result
+            for result in must
+            if result.status == "met"
+            and (
+                result.reason_code in _SELF_REPORT_MET_REASON_CODES
+                or "candidate_self_report" in result.evidence_sources.values()
+            )
+        ]
         if payload.matching_policy.must_have_mode == "strict" and disqualifying:
             return "ineligible"
         if payload.matching_policy.unknown_handling == "manual_review" and (
-            any(result.status == "unknown" for result in must) or inconclusive
+            any(result.status == "unknown" for result in must) or inconclusive or self_reported
         ):
             return "review_required"
         return "eligible"
@@ -1304,30 +1334,30 @@ class MatchingFacade:
     ) -> tuple[FactorResult, str | None, str | None]:
         """Score the pair by the share of its needs the CV answers.
 
-        Each requirement is scored against each passage by the same two halves
-        in the same proportion as before, only at a smaller grain, and the
-        assignment between them is settled under a budget. What the pair scores
-        then depends on which needs are answered rather than on how many terms
-        the posting happens to contain.
+        Each requirement is scored against CV passages on the available
+        lexical and dense signals, then evidence is assigned under a budget.
         """
         requirements = [
             ScoredRequirement(
                 requirement_id=item.requirement_id,
                 priority=item.priority,
-                text=_requirement_label(item),
+                # The dense embedding provider is case-sensitive. Fold both
+                # sides before scoring so case-only edits to a CV are inert.
+                text=_requirement_label(item).casefold(),
             )
             for item in payload.job.requirements
         ]
         spans = [
-            ScoredSpan(evidence_id=item.evidence_id, text=item.text)
+            ScoredSpan(evidence_id=item.evidence_id, text=item.text.casefold())
             for item in payload.resume.evidence
-            if item.text
+            if item.text and not (item.source_block_id or "").startswith("matching-requirement:")
         ]
 
+        mode = payload.matching_policy.semantic_mode
         vectors: dict[str, list[float]] = {}
         embedding_outcome: str | None = None
         warning: str | None = None
-        if payload.matching_policy.semantic_mode != "sparse_only":
+        if mode != "sparse_only" and requirements and spans:
             texts = sorted({item.text for item in requirements if item.text.strip()} | {
                 item.text for item in spans
             })
@@ -1344,6 +1374,9 @@ class MatchingFacade:
             except Exception as exc:  # noqa: BLE001 - a missing half is reported, not raised
                 vectors = {}
                 embedding_outcome = "disabled" if "disabled" in str(exc).lower() else "error"
+                if mode == "dense_only":
+                    factor, warning = self._unknown_semantic(policy_weight, "semantic_scorer_unavailable")
+                    return factor, warning, embedding_outcome
                 warning = "semantic_dense_provider_fallback_to_sparse"
 
         def dense(left: str, right: str) -> float | None:
@@ -1351,10 +1384,15 @@ class MatchingFacade:
                 return None
             return cosine_similarity(vectors[left], vectors[right])
 
+        def sparse(left: str, right: str) -> float | None:
+            if mode == "dense_only":
+                return None
+            return bm25_similarity(left, right, reference_length=40.0)
+
         result = score_by_coverage(
             requirements,
             spans,
-            sparse_similarity=lambda left, right: bm25_similarity(left, right, reference_length=40.0),
+            sparse_similarity=sparse,
             dense_similarity=dense if vectors else None,
             bm25_weight=payload.matching_policy.bm25_weight,
         )
@@ -1362,6 +1400,13 @@ class MatchingFacade:
             return (
                 *self._unknown_semantic(policy_weight, "semantic_input_not_evidenced"),
                 embedding_outcome,
+            )
+        if run_tracking.active_run() is not None:
+            run_tracking.emit(
+                "semantic_coverage_diagnostics",
+                best_pair_similarity=result.best_pair_similarity,
+                accepted_pair_count=len(result.similarity),
+                answered_requirement_count=len(result.answered_requirement_ids),
             )
         return (
             FactorResult(

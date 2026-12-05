@@ -68,6 +68,11 @@ class EvidenceSearchResult(BaseModel):
     items: list[EvidenceSearchItem] = Field(default_factory=list, max_length=12)
 
 
+class _CombinedSearchResult(BaseModel):
+    items: list[EvidenceSearchItem]
+    failed_requirement_ids: list[str] = Field(default_factory=list)
+
+
 class EvidenceSearcher(Protocol):
     def search(self, raw_text: str, requirements: list[dict[str, str]]) -> EvidenceSearchResult: ...
 
@@ -252,13 +257,19 @@ def _search_requirements(searcher, raw_text: str, requirements: list[dict[str, s
     if len(requirements) <= 1 or not get_settings().matching_llm_evidence_search_per_requirement:
         return _cached_search(searcher, raw_text, requirements)
 
-    items: list = []
+    items: list[EvidenceSearchItem] = []
+    failed_requirement_ids: list[str] = []
     for requirement in requirements:
-        answer = _cached_search(searcher, raw_text, [requirement])
-        if isinstance(answer, dict):
-            answer = EvidenceSearchResult.model_validate(answer)
-        items.extend(answer.items)
-    return EvidenceSearchResult(items=items)
+        requirement_id = requirement["requirement_id"]
+        try:
+            answer = _cached_search(searcher, raw_text, [requirement])
+        except Exception as exc:
+            evidence_search_failed.set(True)
+            failed_requirement_ids.append(requirement_id)
+            logger.warning("Evidence search failed for %s: %s", requirement_id, type(exc).__name__)
+            continue
+        items.extend(item for item in answer.items if item.requirement_id == requirement_id)
+    return _CombinedSearchResult(items=items, failed_requirement_ids=failed_requirement_ids)
 
 
 def _default_evidence_searcher() -> EvidenceSearcher | None:
@@ -454,6 +465,7 @@ def reparse_partial_resume(
     llm_recovered: list[dict[str, object]] = []
     llm_status = "not_configured_or_disabled" if unresolved_search and searcher is None else "not_needed"
     llm_requested = 0
+    llm_failed_ids: list[str] = []
     if searcher and unresolved_search:
         if len(raw_text) > settings.matching_llm_evidence_search_max_chars:
             llm_status = "skipped_input_too_large"
@@ -471,7 +483,6 @@ def reparse_partial_resume(
             allowed = unresolved_search[: settings.matching_llm_evidence_search_max_requirements]
             allowed_ids = {item["requirement_id"] for item in allowed}
             llm_requested = len(allowed)
-            seen_requirement_ids: set[str] = set()
             try:
                 proposed = _search_requirements(searcher, raw_text, allowed)
                 if isinstance(proposed, dict):
@@ -480,7 +491,6 @@ def reparse_partial_resume(
                     if (
                         item.requirement_id not in allowed_ids
                         or item.requirement_id not in valid_requirement_ids
-                        or item.requirement_id in seen_requirement_ids
                     ):
                         continue
                     quote = item.exact_quote.strip()
@@ -493,8 +503,9 @@ def reparse_partial_resume(
                     # The document's own characters, not the model's copy of
                     # them, so the span still reads back verbatim.
                     quote = raw_text[start:end]
-                    seen_requirement_ids.add(item.requirement_id)
-                    evidence_id = _evidence_id(resume, start, end, quote)
+                    # Identical text can substantiate different requirements.
+                    scoped_key = f"{item.requirement_id}\0{quote}"
+                    evidence_id = _evidence_id(resume, start, end, scoped_key)
                     if evidence_id in existing:
                         continue
                     existing.add(evidence_id)
@@ -513,16 +524,30 @@ def reparse_partial_resume(
                     llm_recovered.append({"requirement_id": item.requirement_id, "evidence_ref": evidence_id})
                     record = recovered_by_requirement.setdefault(
                         item.requirement_id,
-                        {"requirement_id": item.requirement_id, "concept_ids": [], "matched_aliases": [], "evidence_refs": []},
+                        {
+                            "requirement_id": item.requirement_id,
+                            "concept_ids": [],
+                            "matched_aliases": [],
+                            "evidence_refs": [],
+                        },
                     )
                     record["evidence_refs"].append(evidence_id)
-                llm_status = "evidence_recovered" if llm_recovered else "no_verified_quotes"
+                if isinstance(proposed, _CombinedSearchResult):
+                    llm_failed_ids = proposed.failed_requirement_ids
+                if llm_failed_ids:
+                    llm_status = (
+                        "partial_failure" if len(llm_failed_ids) < llm_requested else "provider_error"
+                    )
+                else:
+                    llm_status = "evidence_recovered" if llm_recovered else "no_verified_quotes"
             except (ValidationError, ValueError, TypeError, AttributeError) as exc:
                 llm_status = "invalid_output"
+                llm_failed_ids = sorted(allowed_ids)
                 evidence_search_failed.set(True)
                 logger.warning("Matching evidence search returned invalid output: %s", type(exc).__name__)
             except Exception as exc:  # Retrieval failure must never break matching.
                 llm_status = "provider_error"
+                llm_failed_ids = sorted(allowed_ids)
                 evidence_search_failed.set(True)
                 logger.warning("Matching evidence search failed: %s", type(exc).__name__)
 
@@ -541,6 +566,7 @@ def reparse_partial_resume(
         canonical_evidence_count=len(resume.evidence),
         recovered_count=len(recovered),
         llm_search_status=llm_status,
+        llm_failed_requirement_ids=llm_failed_ids,
         llm_recovered_by_requirement=llm_recovered,
         recovered_by_requirement=list(recovered_by_requirement.values()),
         recovered_evidence_refs=[item.evidence_id for item in recovered],
@@ -552,6 +578,7 @@ def reparse_partial_resume(
         llm_requested_count=llm_requested,
         llm_recovered_count=len(llm_recovered),
         llm_search_status=llm_status,
+        llm_failed_requirement_ids=llm_failed_ids,
         unresolved_count=len(unresolved_search),
         duration_ms=int((time.perf_counter() - started) * 1000),
     )

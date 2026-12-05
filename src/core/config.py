@@ -64,14 +64,18 @@ class Settings(BaseSettings):
     interview_ai_requests_per_minute: int = Field(default=20, ge=1, le=600)
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["http://localhost:3000"])
 
+    # Only a development/test default. Any other APP_ENV refuses to start with
+    # it, or with a short secret (validate_production).
     jwt_secret: str = "development-only-secret-change-me"
     jwt_algorithm: str = "HS256"
     jwt_expires_minutes: int = 10080
     google_oauth_userinfo_url: str = "https://www.googleapis.com/oauth2/v3/userinfo"
-    # Local/dev bootstrap only. Both values must be supplied to create the
-    # initial administrator; credentials are never hard-coded in application code.
+    # Optional initial internal accounts. Both values for each role must be
+    # supplied; credentials are never hard-coded in application code.
     bootstrap_admin_email: str | None = None
     bootstrap_admin_password: str | None = None
+    bootstrap_expert_email: str | None = None
+    bootstrap_expert_password: str | None = None
 
     r2_endpoint_url: str | None = None
     r2_bucket_name: str | None = None
@@ -142,10 +146,44 @@ class Settings(BaseSettings):
     llm_provider: str = "openai"
     # Pin the snapshot so an alias update cannot silently change eval behavior.
     llm_model: str = "gpt-5.4-mini-2026-03-17"
+    # The Talker model of INTERVIA_INTERVIEW_AGENT_V2_SPEC §6.3, reached through
+    # the same OpenAI provider as `llm_model` -- no second model server (§1.1).
+    # Empty means "use llm_model"; the Hybrid path stays off until
+    # `interview_talker_enabled` is set, so this value alone changes nothing.
+    interview_talker_model: str = ""
+    interview_talker_enabled: bool = False
+    # Hard provider-call budgets, charged at dispatch (src/modules/ai/budget.py)
+    # before each request leaves: one candidate turn, one speculative preview,
+    # and the whole session in this process. Retries, dropped-option retries,
+    # fallback speech calls and speculation all count. A refused call fails
+    # like a provider error and the turn falls back the same way. The §13
+    # pilot measured 1-2 calls per turn and 2 per preview; the caps leave room
+    # for one fallback and one retry, not for a loop.
+    interview_turn_call_budget: int = Field(default=6, ge=1, le=50)
+    interview_preview_call_budget: int = Field(default=2, ge=1, le=10)
+    interview_session_call_budget: int = Field(default=120, ge=1, le=5000)
+    # Context-aware streaming backchanneling (brief 2026-11-26): the existing
+    # Talker (`interview_talker_model`, the Luna model on the same provider)
+    # writes short conversational acknowledgments while the candidate speaks
+    # or the Thinker works -- never a decision, never state. Off by default;
+    # needs the Talker model. Calls per candidate turn and the gap between two
+    # are cost bounds, not generation rules: the model decides to speak or not.
+    interview_backchannel_enabled: bool = False
+    interview_backchannel_calls_per_turn: int = Field(default=3, ge=1, le=10)
+    interview_backchannel_min_gap_seconds: float = Field(default=4.0, ge=0.0, le=60.0)
+    # The probe (2026-11-26) saw an 18-word line against a prompt asking for 12:
+    # the prompt now asks for 10 and the cap leaves room, so one long-ish line
+    # is said rather than every line being cut.
+    interview_backchannel_max_words: int = Field(default=16, ge=3, le=40)
     # Dynamic interview planning is opt-in because its time-allocation values
     # are Product policy. When enabled, the JSON must satisfy PlannerPolicyConfig.
     interview_dynamic_planner_enabled: bool = False
     interview_planner_policy_json: str | None = None
+    # P2 `search_question_bank` ranks the code-filtered candidate pool by the
+    # stored requirement/question vectors (agents/planner/retrieval.py). A
+    # target without vectors keeps keyword ranking; needs question_embeddings_enabled.
+    # Set false to compare against keyword-only ranking.
+    interview_planner_semantic_retrieval_enabled: bool = True
     # Shared self-hosted model-service settings.  Modules consume these through
     # src.modules.ai rather than coupling themselves to a tunnel/provider.
     ai_model_url: str | None = None
@@ -178,6 +216,11 @@ class Settings(BaseSettings):
     embedding_dimension: int = 1024
     embedding_cache_enabled: bool = True
     embedding_cache_dir: str = "models_cache/embedding_cache"
+    # Vectors of JD requirements / CV evidence kept in text_embeddings by content
+    # hash, so the same text is embedded once across runs and instances.
+    embedding_db_cache_enabled: bool = True
+    # Embed active question-bank versions in the worker (publish, import, reindex).
+    question_embeddings_enabled: bool = True
 
     # Document extraction provider. Select the adapter used by CV and JD jobs.
     # Supported values: mineru (default) and paddleocr.
@@ -220,6 +263,11 @@ class Settings(BaseSettings):
     rabbitmq_jd_queue: str = "jd-processing"
     rabbitmq_matching_queue: str = "matching"
     rabbitmq_max_attempts: int = 3
+    # Background grading (agents/evaluator/evaluation_job.py): its own queue so
+    # a minutes-long grade never holds up CV parsing on the shared worker, and
+    # its own attempt cap (each attempt is a full grading run).
+    rabbitmq_interview_evaluation_queue: str = "interview-evaluation"
+    interview_evaluation_max_attempts: int = Field(default=4, ge=1, le=10)
 
     @field_validator("cors_origins", mode="before")
     @classmethod
@@ -228,9 +276,29 @@ class Settings(BaseSettings):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
 
+    @property
+    def is_development_like(self) -> bool:
+        """development / test / local: the only environments that may run on defaults."""
+        return self.app_env.casefold() in {"development", "dev", "test", "testing", "local"}
+
+    @property
+    def api_docs_enabled(self) -> bool:
+        """/docs, /redoc and /openapi.json are served outside production only."""
+        return self.app_env.casefold() != "production"
+
     def validate_production(self) -> None:
-        if self.app_env.casefold() == "production" and len(self.jwt_secret) < 32:
-            raise RuntimeError("JWT_SECRET must contain at least 32 characters in production")
+        """Refuse to start on a weak or default signing key outside development.
+
+        The same secret signs the API JWTs and the voice-runtime credentials;
+        a staging box left on the shipped default was as open as production.
+        """
+        if self.is_development_like:
+            return
+        default_secret = type(self).model_fields["jwt_secret"].default
+        if len(self.jwt_secret) < 32 or self.jwt_secret == default_secret:
+            raise RuntimeError(
+                f"JWT_SECRET must be set to at least 32 random characters when APP_ENV={self.app_env!r}"
+            )
 
 
 @lru_cache

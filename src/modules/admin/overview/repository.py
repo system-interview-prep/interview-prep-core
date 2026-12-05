@@ -11,13 +11,88 @@ from src.modules.admin.shared.query_constants import EFFECTIVE_SESSION_MODE
 DEMO_MAX_MINUTES = 3
 
 
-async def load_overview_metrics(db: AsyncSession) -> dict[str, Any]:
+async def load_overview_counts(
+    db: AsyncSession,
+    *,
+    start_date: datetime,
+    end_date: datetime,
+    interview_mode: str | None = None,
+    job_profile_id: str | None = None,
+) -> dict[str, int]:
+    mode_filter = ""
+    if interview_mode == "chat":
+        mode_filter = "AND LOWER(COALESCE(s.mode, s.type, 'text')) IN ('text', 'chat')"
+    elif interview_mode == "video":
+        mode_filter = "AND LOWER(COALESCE(s.mode, s.type, 'text')) IN ('call', 'video')"
+    elif interview_mode == "voice":
+        mode_filter = "AND LOWER(COALESCE(s.mode, s.type, 'text')) = 'voice'"
+    job_filter = "AND s.job_id = :job_id" if job_profile_id else ""
+    params: dict[str, Any] = {"start": start_date, "end": end_date}
+    if job_profile_id:
+        params["job_id"] = job_profile_id
     candidates = await db.execute(
         text(
-            "SELECT COUNT(*) FROM users u "
-            "WHERE EXISTS (SELECT 1 FROM user_role_assignments ura "
-            "WHERE ura.user_id = u.id AND ura.role = 'CANDIDATE')"
-        )
+            "SELECT COUNT(DISTINCT s.user_id) FROM interview_sessions s "
+            "WHERE s.started_at >= :start AND s.started_at < :end "
+            "AND EXISTS (SELECT 1 FROM user_role_assignments ura "
+            "WHERE ura.user_id = s.user_id AND ura.role = 'CANDIDATE') "
+            f"{mode_filter} {job_filter}"
+        ),
+        params,
+    )
+    summary = await db.execute(
+        text(
+            "SELECT COUNT(*) AS total, "
+            "COUNT(*) FILTER (WHERE UPPER(COALESCE(s.status, '')) <> 'CLOSED') AS active, "
+            "COUNT(*) FILTER (WHERE UPPER(COALESCE(s.status, '')) = 'CLOSED') AS closed, "
+            "COUNT(*) FILTER (WHERE UPPER(COALESCE(s.status, '')) = 'CLOSED' "
+            "AND EXISTS (SELECT 1 FROM interview_evaluations e WHERE e.session_id = s.id)) AS graded "
+            "FROM interview_sessions s WHERE s.started_at >= :start AND s.started_at < :end "
+            f"{mode_filter} {job_filter}"
+        ),
+        params,
+    )
+    result = dict(summary.mappings().first() or {})
+    return {
+        "totalCandidates": int(candidates.scalar() or 0),
+        "totalSessions": int(result.get("total") or 0),
+        "activeSessions": int(result.get("active") or 0),
+        "completedSessions": int(result.get("closed") or 0),
+        "gradedSessions": int(result.get("graded") or 0),
+    }
+
+
+async def load_overview_metrics(
+    db: AsyncSession,
+    *,
+    start_date: datetime,
+    end_date: datetime,
+    interview_mode: str | None = None,
+    job_profile_id: str | None = None,
+    granularity: str = "day",
+) -> dict[str, Any]:
+    mode_filter = ""
+    if interview_mode == "chat":
+        mode_filter = "AND LOWER(COALESCE(s.mode, s.type, 'text')) IN ('text', 'chat')"
+    elif interview_mode == "video":
+        mode_filter = "AND LOWER(COALESCE(s.mode, s.type, 'text')) IN ('call', 'video')"
+    elif interview_mode == "voice":
+        mode_filter = "AND LOWER(COALESCE(s.mode, s.type, 'text')) = 'voice'"
+    job_filter = "AND s.job_id = :job_id" if job_profile_id else ""
+    params: dict[str, Any] = {"start": start_date, "end": end_date}
+    if job_profile_id:
+        params["job_id"] = job_profile_id
+    # Granularity is selected from this fixed allowlist, never interpolated from user input.
+    bucket = "hour" if granularity == "hour" else "week" if granularity == "week" else "day"
+    candidates = await db.execute(
+        text(
+            "SELECT COUNT(DISTINCT s.user_id) FROM interview_sessions s "
+            "WHERE s.started_at >= :start AND s.started_at < :end "
+            "AND EXISTS (SELECT 1 FROM user_role_assignments ura "
+            "WHERE ura.user_id = s.user_id AND ura.role = 'CANDIDATE') "
+            f"{mode_filter} {job_filter}"
+        ),
+        params,
     )
     sessions = await db.execute(
         text(
@@ -35,17 +110,29 @@ async def load_overview_metrics(db: AsyncSession) -> dict[str, Any]:
                    AVG(CASE WHEN s.ended_at IS NOT NULL AND s.started_at IS NOT NULL
                        THEN EXTRACT(EPOCH FROM (s.ended_at - s.started_at)) / 60.0 ELSE NULL END) AS avg_duration
             FROM interview_sessions s
+            WHERE s.started_at >= :start AND s.started_at < :end {mode_filter} {job_filter}
             """
-        )
+        ),
+        params,
     )
-    score = await db.execute(text("SELECT AVG(overall_score) FROM interview_evaluations"))
+    score = await db.execute(
+        text(
+            "SELECT AVG(ev.overall_score) FROM interview_sessions s "
+            "LEFT JOIN LATERAL (SELECT e.overall_score FROM interview_evaluations e "
+            "WHERE e.session_id = s.id ORDER BY e.evaluated_at DESC LIMIT 1) ev ON TRUE "
+            "WHERE s.started_at >= :start AND s.started_at < :end AND ev.overall_score IS NOT NULL "
+            f"{mode_filter} {job_filter}"
+        ),
+        params,
+    )
     trend = await db.execute(
         text(
-            "SELECT date_trunc('month', started_at) AS bucket, COUNT(*) AS count "
-            "FROM interview_sessions "
-            "WHERE started_at >= NOW() - INTERVAL '6 months' "
-            "GROUP BY 1 ORDER BY 1 ASC"
-        )
+            f"SELECT date_trunc('{bucket}', s.started_at AT TIME ZONE 'Asia/Ho_Chi_Minh') AS bucket, COUNT(*) AS count "
+            "FROM interview_sessions s "
+            "WHERE s.started_at >= :start AND s.started_at < :end "
+            f"{mode_filter} {job_filter} GROUP BY 1 ORDER BY 1 ASC"
+        ),
+        params,
     )
     return {
         "total_candidates": candidates.scalar() or 0,

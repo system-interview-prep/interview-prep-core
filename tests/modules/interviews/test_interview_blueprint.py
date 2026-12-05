@@ -3,18 +3,18 @@
 import pytest
 from pydantic import ValidationError
 
-from src.modules.interviews.application.runtime.chat_runtime import session_blueprint
-from src.modules.interviews.application.interview_blueprints import _view
+from src.modules.interviews.session.chat_runtime import session_blueprint
+from src.modules.interviews.blueprint.service import _view
 from src.modules.interviews.core.session_policy.blueprint import (
     InterviewBlueprint,
     blueprint_from_payload,
     default_blueprint,
 )
-from src.modules.interviews.core.conversation.turn_engine import InterviewCoreEngine
+from src.modules.interviews.agents.interviewer.engine import InterviewCoreEngine
 from src.modules.interviews.core.conversation.turn_rules import MAX_QNA_QUESTIONS, QNA_BUDGET_SECONDS, TIME_THRESHOLDS
 from src.modules.interviews.core.contracts.interview import InterviewStage
-from src.modules.interviews.planning.planner import _question_budget
-from src.modules.interviews.planning.question_selector import _behavioral_snapshot, _technical_stage
+from src.modules.interviews.agents.planner.planner import _question_budget
+from src.modules.interviews.agents.planner.selection import _behavioral_snapshot, _technical_stage
 
 
 def test_default_blueprint_keeps_every_previous_constant() -> None:
@@ -182,10 +182,15 @@ def test_four_eyes_rule_on_actions() -> None:
     expert, admin = "expert-1", "admin-1"
     draft = _view(_row("DRAFT", expert), actor_id=expert, roles=["QUESTION_AUTHOR"])["actions"]
     assert draft["edit"] and draft["submit"] and not draft["activate"]
+    review_by_peer = _view(_row("IN_REVIEW", expert), actor_id="expert-2", roles=["QUESTION_AUTHOR"])["actions"]
+    assert review_by_peer["activate"] and review_by_peer["reject"]
+    own_by_expert = _view(_row("IN_REVIEW", expert), actor_id=expert, roles=["QUESTION_AUTHOR"])["actions"]
+    assert not own_by_expert["activate"]
+    # An admin account reads only: no activation, even on someone else's version.
     review_by_admin = _view(_row("IN_REVIEW", expert), actor_id=admin, roles=["ADMIN"])["actions"]
-    assert review_by_admin["activate"] and review_by_admin["reject"]
-    own_by_admin = _view(_row("IN_REVIEW", admin), actor_id=admin, roles=["ADMIN"])["actions"]
-    assert not own_by_admin["activate"]
+    assert not review_by_admin["activate"] and not review_by_admin["reject"]
+    both = _view(_row("IN_REVIEW", expert), actor_id=admin, roles=["ADMIN", "QUESTION_AUTHOR"])["actions"]
+    assert not both["activate"]
     other_expert = _view(_row("DRAFT", expert), actor_id="expert-2", roles=["QUESTION_AUTHOR"])["actions"]
     assert not other_expert["edit"]
 
@@ -200,11 +205,11 @@ def test_blueprint_api_requires_an_internal_role(client) -> None:
         for route in router.routes
         if route.path.endswith(("/activate", "/reject"))
     }
-    assert guards and all(any("require_admin" in name for name in names) for names in guards.values())
+    assert guards and all(any("require_expert" in name for name in names) for names in guards.values())
 
 
 def test_preview_endpoint_logic_reports_overflow() -> None:
-    from src.modules.interviews.application.interview_blueprints import BlueprintError, _parse
+    from src.modules.interviews.blueprint.service import BlueprintError, _parse
 
     with pytest.raises(BlueprintError) as excinfo:
         _parse({"warmUp": {"softAnswerSeconds": 300, "hardAnswerSeconds": 100}})

@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, Query
+from datetime import datetime
+
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import require_admin
@@ -10,10 +12,22 @@ router = APIRouter(tags=["admin"])
 
 @router.get("/overview")
 async def get_admin_overview(
+    start_date: datetime | None = Query(None, alias="start_date"),
+    end_date: datetime | None = Query(None, alias="end_date"),
+    job_profile_id: str | None = Query(None, max_length=36),
+    interview_mode: str | None = Query(None, pattern="^(chat|voice|video)$"),
     _: dict = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    return await get_overview(db)
+    if start_date and end_date and start_date >= end_date:
+        raise HTTPException(status_code=422, detail="end_date must be later than start_date")
+    return await get_overview(
+        db,
+        start_date=start_date,
+        end_date=end_date,
+        job_profile_id=job_profile_id,
+        interview_mode=interview_mode,
+    )
 
 
 @router.get("/practice")

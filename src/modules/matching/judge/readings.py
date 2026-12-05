@@ -22,7 +22,7 @@ from pydantic import Field
 from src.modules.user_cvs.schemas import CanonicalModel
 
 PROMPT_VERSION = "entailment-v1"
-GATE_PROMPT_VERSION = "gate-v1"
+GATE_PROMPT_VERSION = "gate-v2"
 NUMERIC_PROMPT_VERSION = "numeric-v1"
 
 Relation = Literal["satisfies", "partially", "unrelated", "unsure"]

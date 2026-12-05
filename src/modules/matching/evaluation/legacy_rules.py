@@ -647,19 +647,16 @@ def _absence_is_conclusive(resume: CanonicalResume) -> bool:
     )
 
 
-def _absence_result(
-    requirement: UnresolvedRequirement,
-    resume: CanonicalResume,
-    *,
-    reason_prefix: str = "requirement",
-) -> RequirementResult:
-    return _result(
-        requirement,
+def _absence_result(requirement: UnresolvedRequirement) -> RequirementResult:
+    # A generic capability can be described with different wording or across
+    # several CV passages. Retrieval returning nothing does not establish absence.
+    return RequirementResult(
+        requirementId=requirement.requirement_id,
         status="unknown",
-        reason_code=f"{reason_prefix}_not_evidenced",
+        reasonCode="requirement_not_evidenced",
         confidence=0.6,
-        evidence_explanation=(
-            f"CV hiện tại chưa nhắc tới “{requirement.raw_label}” — cần ứng viên xác nhận thêm."
+        evidenceExplanation=(
+            f"Chưa tìm được bằng chứng trong CV cho “{requirement.raw_label}”. Cần ứng viên xác nhận thêm."
         ),
     )
 
@@ -853,7 +850,7 @@ def _generic_requirement_result(
                 for evidence in weak_candidates
             ]
     if not candidates:
-        return _absence_result(requirement, resume, reason_prefix="requirement")
+        return _absence_result(requirement)
     strongest = _evidence_strength(candidates[0])
     strongest_overlap = max(
         (

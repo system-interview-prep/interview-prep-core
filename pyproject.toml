@@ -53,11 +53,18 @@ dev = [
   "httpx>=0.27,<1",
   "ruff>=0.5,<1",
 ]
+memory = [
+    "langchain-openai>=1.8,<2",
+    "langmem==0.0.30",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 asyncio_mode = "auto"
 addopts = "--import-mode=importlib --basetemp=.pytest_temp"
+markers = [
+  "live_llm(reason): calls the real model provider; skipped unless LIVE_LLM_TESTS=1",
+]
 
 [tool.ruff]
 line-length = 110

@@ -4,7 +4,9 @@ services:
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-interview}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-interview_password}
-    ports: ["5672:5672", "15672:15672"]
+    # Development compose: the broker and its management UI are reachable from
+    # this machine only, never from the network (default credentials).
+    ports: ["127.0.0.1:5672:5672", "127.0.0.1:15672:15672"]
     volumes: ["rabbitmq_data:/var/lib/rabbitmq"]
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
@@ -18,7 +20,7 @@ services:
       POSTGRES_USER: user
       POSTGRES_PASSWORD: password
       POSTGRES_DB: matching_db
-    ports: ["${POSTGRES_HOST_PORT:-${POSTGRES_PORT:-5432}}:5432"]
+    ports: ["127.0.0.1:${POSTGRES_HOST_PORT:-${POSTGRES_PORT:-5432}}:5432"]
     volumes: ["pgdata:/var/lib/postgresql/data"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U user -d matching_db"]
@@ -63,7 +65,7 @@ services:
   voice-agent:
     # LiveKit voice interview agent. Separate from the API so a backend reload
     # does not drop live calls. It does not hot-reload: restart this service
-    # after changing src/modules/interviews/adapters/voice/*.
+    # after changing src/modules/interviews/realtime/* or adapters/voice/*.
     # Reuses the backend image (same api target) instead of building a second one.
     image: interview-prep-core-backend:latest
     env_file:
@@ -86,7 +88,7 @@ services:
       # Audio of fixed interviewer lines, reused by every session.
       VOICE_LAB_TTS_CACHE_DIR: /var/cache/intervia-tts
     working_dir: /app
-    command: ["python", "-m", "src.modules.interviews.adapters.voice.runtime.livekit_agent", "start"]
+    command: ["python", "-m", "src.modules.interviews.realtime.runtime", "start"]
     volumes: ["./src:/app/src", "voice-tts-cache:/var/cache/intervia-tts"]
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -138,6 +140,27 @@ services:
       CELERY_BROKER_URL: amqp://${RABBITMQ_USER:-interview}:${RABBITMQ_PASSWORD:-interview_password}@rabbitmq:5672/
       DATABASE_URL: postgresql://user:password@postgres-db:5432/matching_db
     command: ["celery", "-A", "src.workers.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=1", "--queues=celery,cv-processing,jd-processing,matching"]
+    volumes: ["./src:/app/src", "./tests:/app/tests", "./trace-logs:/app/trace-logs", "./models_cache:/app/models_cache", "./pyproject.toml:/app/pyproject.toml:ro"]
+    depends_on:
+      rabbitmq: {condition: service_healthy}
+      postgres-db: {condition: service_healthy}
+      backend: {condition: service_healthy}
+
+  # Grades closed interviews in the background (src/modules/interviews/jobs/
+  # evaluation_job.py). Its own service: one grade takes 1-3 minutes and the
+  # shared worker runs one task at a time, so it would block CV parsing.
+  worker-interview:
+    build:
+      context: .
+      target: worker
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-interview}:${RABBITMQ_PASSWORD:-interview_password}@rabbitmq:5672/
+      CELERY_BROKER_URL: amqp://${RABBITMQ_USER:-interview}:${RABBITMQ_PASSWORD:-interview_password}@rabbitmq:5672/
+      DATABASE_URL: postgresql://user:password@postgres-db:5432/matching_db
+    command: ["celery", "-A", "src.workers.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=2", "--queues=interview-evaluation"]
     volumes: ["./src:/app/src", "./tests:/app/tests", "./trace-logs:/app/trace-logs", "./models_cache:/app/models_cache", "./pyproject.toml:/app/pyproject.toml:ro"]
     depends_on:
       rabbitmq: {condition: service_healthy}

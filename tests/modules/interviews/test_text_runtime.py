@@ -3,7 +3,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 import pytest
 
-from src.modules.interviews.application.runtime.text_runtime import (
+from src.modules.interviews.session.text_runtime import (
     TurnStateError,
     _turn_payload,
     ask_turn,
@@ -284,3 +284,33 @@ async def test_turn_runtime_refuses_chat_interview_sessions(experience_type) -> 
     with pytest.raises(TurnStateError, match="question practice"):
         await complete_text_runtime(db=db, session_row=session_row)
     db.execute.assert_not_called()
+
+
+def test_turn_payload_hides_answer_material():
+    """S1: the text runtime hands the candidate the question, never the answer."""
+    payload = _turn_payload(
+        {
+            "id": "turn-9",
+            "turn_index": 3,
+            "status": "PLANNED",
+            "question_version_id": None,
+            "rubric_version_id": None,
+            "question_snapshot": {
+                "questionText": "Viết hàm đảo chuỗi.",
+                "starterCode": "def reverse(s): ...",
+                "testCasesCode": "assert reverse('ab') == 'ba'",
+                "solutionCode": "return s[::-1]",
+                "expectedPoints": [{"text": "slicing"}],
+                "rubric": {"criteria": []},
+                "canonicalSnapshot": {"solution_code": "return s[::-1]"},
+            },
+            "answer_text": None,
+            "started_at": None,
+            "completed_at": None,
+        }
+    )
+    question = payload["question"]
+    assert question["questionText"] == "Viết hàm đảo chuỗi."
+    assert question["starterCode"] and question["testCasesCode"]
+    for hidden in ("solutionCode", "expectedPoints", "rubric", "canonicalSnapshot"):
+        assert hidden not in question

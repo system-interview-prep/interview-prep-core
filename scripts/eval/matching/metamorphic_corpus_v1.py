@@ -38,6 +38,7 @@ import random
 import re
 import sys
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 
@@ -180,6 +181,31 @@ async def requirement_labels(jd_id: str) -> dict[str, str]:
     return out
 
 
+async def resume_evidence_texts(cv_id: str) -> list[str]:
+    """Read parsed evidence text used by matching for a CV."""
+    async with SessionFactory() as db:
+        row = (await db.execute(
+            text("SELECT parsed_data FROM user_cvs WHERE id = :id"), {"id": cv_id}
+        )).mappings().one()
+    data = row["parsed_data"]
+    if isinstance(data, str):
+        data = json.loads(data)
+    return [
+        str(item.get("text") or "")
+        for item in data.get("evidence") or []
+        if str(item.get("text") or "").strip()
+    ]
+
+
+async def resume_raw_text(cv_id: str) -> str:
+    """Read raw CV text so MR5 can only promote a quote already in the CV."""
+    async with SessionFactory() as db:
+        row = (await db.execute(
+            text("SELECT raw_text FROM user_cvs WHERE id = :id"), {"id": cv_id}
+        )).mappings().one()
+    return str(row["raw_text"] or "")
+
+
 async def drop_clone(table: str, clone_id: str) -> None:
     async with SessionFactory() as db:
         await db.execute(text(f"DELETE FROM {table} WHERE id = :id"), {"id": clone_id})
@@ -224,10 +250,12 @@ def mr1_jd(data, ctx):
 # cannot be an artefact of one string. They must NOT borrow words from the CV:
 # that would make the requirement satisfiable and void the relation.
 MR2_PROBES = (
-    "Kinh nghiem van hanh lo phan ung hat nhan",
-    "Chung chi lan bien sau chuyen nghiep tren 200 met",
-    "Kinh nghiem huan luyen chim ung san moi",
-    "Giay phep dieu khien tau pha bang vung cuc",
+    "Restoration of fifteenth-century Venetian Murano glass furnaces",
+    "Taxonomic cataloguing of Antarctic benthic amphipods",
+    "Professional oboe reed carving from Mediterranean cane",
+    "Equine dental surgery for retired racehorses",
+    "Archaeological decipherment of Minoan Linear A tablets",
+    "Commercial salt harvesting from subsurface Europa brines",
 )
 
 
@@ -235,11 +263,22 @@ def mr2_jd(data, ctx):
     reqs = _requirements(data)
     if not reqs:
         raise Skip("no requirement to copy a shape from")
+    resume_text = " ".join(ctx.get("resume_evidence_texts") or []).casefold()
+    resume_tokens = set(re.findall(r"[a-z0-9+#.]+", unicodedata.normalize("NFKD", resume_text)))
+    candidates = []
+    for probe_text in MR2_PROBES:
+        tokens = set(re.findall(r"[a-z0-9+#.]+", unicodedata.normalize("NFKD", probe_text.casefold())))
+        meaningful = {token for token in tokens if len(token) > 3}
+        if not meaningful.intersection(resume_tokens):
+            candidates.append(probe_text)
+    if not candidates:
+        raise Skip("no out-of-domain MR2 probe without CV vocabulary overlap")
     seed = hashlib.sha256(str(ctx.get("jd_id", "")).encode()).hexdigest()[:8]
+    probe_text = candidates[int(seed, 16) % len(candidates)]
     probe = copy.deepcopy(reqs[0])
     probe["requirementId"] = "mr2-unsatisfiable"
     probe["priority"] = "preferred"
-    probe["rawLabel"] = MR2_PROBES[int(seed, 16) % len(MR2_PROBES)]
+    probe["rawLabel"] = probe_text
     for key in ("concept", "atomicConcepts", "skill", "minimumExperienceMonths",
                 "operator", "threshold", "groupOperator"):
         probe.pop(key, None)
@@ -277,9 +316,9 @@ def mr3_cv(parsed, raw_text, ctx):
 
 
 def mr5_cv(parsed, raw_text, ctx):
-    # Append the text of a requirement the control reports as not_met. The
-    # relation is "give the CV evidence for something it was missing, coverage
-    # must not fall" - a fixed sentence that evidences nothing tests nothing.
+    # Add a synthetic, explicitly target-scoped span to the structured CV
+    # evidence index. MR5_CONTROL uses the same empty raw-text condition, so
+    # targeted reparse cannot introduce unrelated changes between the pair.
     unmet = [r for r in (ctx.get("control", {}).get("requirements") or [])
              if r.get("status") == "not_met"]
     if not unmet:
@@ -288,84 +327,70 @@ def mr5_cv(parsed, raw_text, ctx):
     target = next((r for r in unmet if labels.get(str(r.get("id")))), None)
     if target is None:
         raise Skip("no text available for any unmet requirement")
-    # Appending to raw_text alone changes nothing: CanonicalResume.evidence is
-    # taken from parsed_data["evidence"] and never re-derived from the text, so
-    # a line added to raw_text is invisible to requirement evaluation. Measured:
-    # coverage stood still on every pair. The CV has to gain the evidence record
-    # a parser would have produced for the new span.
     existing = parsed.get("evidence") or []
     if not existing:
         raise Skip("CV carries no evidence records to extend")
     sample = existing[0]
-    line = labels[str(target["id"])]
-    start = len(raw_text) + 1
+    target_id = str(target["id"])
+    ctx["mr5_target_id"] = target_id
+    quote = f"I have directly performed: {labels[target_id]}"
+    start = max((int(item.get("charEnd") or 0) for item in existing), default=0) + 1
+    end = start + len(quote)
     parsed["evidence"] = existing + [{
-        "evidenceId": "ev-mr5-" + hashlib.sha256(line.encode()).hexdigest()[:12],
-        "text": line,
+        "evidenceId": "ev-mr5-" + hashlib.sha256((target_id + quote).encode()).hexdigest()[:12],
+        "text": quote,
         "charStart": start,
-        "charEnd": start + len(line),
+        "charEnd": end,
         "page": sample.get("page", 1),
-        "section": sample.get("section"),
+        "section": "raw_text_llm_retrieval",
         "documentId": sample.get("documentId"),
         "documentSha256": sample.get("documentSha256"),
         "evidenceSource": sample.get("evidenceSource", "document"),
-        "sourceBlockId": sample.get("sourceBlockId"),
+        "sourceBlockId": f"matching-requirement:{target_id}",
         "readingOrder": max((e.get("readingOrder") or 0) for e in existing) + 1,
         "boundingBox": None,
         "sourceRequirementId": None,
     }]
-    return parsed, raw_text + "\n" + line
+    return parsed, ""
 
 
-def _upper(value):
-    return value.upper() if isinstance(value, str) else value
+def mr5_control_cv(parsed, raw_text, ctx):
+    """Matched MR5 control: same canonical evidence, with raw-text recovery off."""
+    return parsed, ""
 
 
 def mr6_cv(parsed, raw_text, ctx):
-    # Case and whitespace only, on BOTH halves of the input. raw_text feeds the
-    # sparse index; the parsed labels feed the embedding. Mutating raw_text
-    # alone left the dense half untouched, so the relation tested half a system.
+    """Change CV letter case only and keep character offsets stable."""
     for claim in parsed.get("skills") or []:
-        concept = claim.get("concept")
-        if isinstance(concept, dict):
-            concept["label"] = _upper(concept.get("label"))
+        if isinstance(claim, dict):
+            if isinstance(claim.get("rawLabel"), str):
+                claim["rawLabel"] = claim["rawLabel"].lower()
+            concept = claim.get("concept")
+            if isinstance(concept, dict) and isinstance(concept.get("label"), str):
+                concept["label"] = concept["label"].lower()
     for item in parsed.get("careerClassifications") or []:
-        if isinstance(item, dict):
-            item["label"] = _upper(item.get("label"))
+        if isinstance(item, dict) and isinstance(item.get("label"), str):
+            item["label"] = item["label"].lower()
     for project in parsed.get("projects") or []:
         if isinstance(project, dict):
-            project["name"] = _upper(project.get("name"))
-            project["description"] = _upper(project.get("description"))
+            for key in ("name", "description"):
+                if isinstance(project.get(key), str):
+                    project[key] = project[key].lower()
     for employment in parsed.get("employment") or []:
         if not isinstance(employment, dict):
             continue
         if isinstance(employment.get("responsibilities"), list):
             employment["responsibilities"] = [
-                _upper(t) for t in employment["responsibilities"]
+                value.lower() if isinstance(value, str) else value
+                for value in employment["responsibilities"]
             ]
         for achievement in employment.get("achievements") or []:
-            if isinstance(achievement, dict):
-                achievement["text"] = _upper(achievement.get("text"))
-
-    # The evidence spans carry the CV text too, and leaving them in their
-    # original case hands the system a CV whose raw_text and whose spans
-    # disagree - a different CV, not the same one in capitals.
-    # MR6_FOLD_EVIDENCE=1 folds them as well, so the relation delivers what
-    # it claims to deliver.
-    if os.environ.get("MR6_FOLD_EVIDENCE") == "1":
-        for span in parsed.get("evidence") or []:
-            if isinstance(span, dict):
-                span["text"] = _upper(span.get("text"))
-    # Collapsing whitespace shifts every character offset in raw_text while
-    # the evidence spans keep the offsets they were given, so the CV that
-    # reaches the system is internally inconsistent. A difference in score may
-    # then be the system noticing that, not the system being case sensitive.
-    # MR6_CASE_ONLY=1 drops the collapsing so the two can be told apart.
-    if os.environ.get("MR6_CASE_ONLY") == "1":
-        return parsed, raw_text.upper()
-    collapsed = re.sub(r"[ \t]+", " ", raw_text)
-    collapsed = re.sub(r"\n{3,}", "\n\n", collapsed)
-    return parsed, collapsed.upper()
+            if isinstance(achievement, dict) and isinstance(achievement.get("text"), str):
+                achievement["text"] = achievement["text"].lower()
+    for span in parsed.get("evidence") or []:
+        if isinstance(span, dict) and isinstance(span.get("text"), str):
+            span["text"] = span["text"].lower()
+    return parsed, raw_text.lower()
 
 
 class Skip(Exception):
@@ -377,7 +402,10 @@ def mr0_cv(parsed, raw_text, ctx):
 
 
 JD_MUTATORS = {"MR0": mr0_jd, "MR1": mr1_jd, "MR2": mr2_jd, "MR4": mr4_jd}
-CV_MUTATORS = {"MR0_CV": mr0_cv, "MR3": mr3_cv, "MR5": mr5_cv, "MR6": mr6_cv}
+CV_MUTATORS = {
+    "MR0_CV": mr0_cv, "MR3": mr3_cv, "MR5": mr5_cv,
+    "MR5_CONTROL": mr5_control_cv, "MR6": mr6_cv,
+}
 
 
 # -------------------------------------------------------------- the relations
@@ -404,7 +432,20 @@ def observed(body: dict) -> dict:
         # Per-requirement status, so a mutation can be aimed at what
         # this pair is actually doing instead of chosen blind.
         "requirements": [
-            {"id": r.get("requirementId"), "status": r.get("status")} for r in reqs
+            {
+                "id": r.get("requirementId"),
+                "status": r.get("status"),
+                "score": r.get("score"),
+                "reason": r.get("reasonCode"),
+                "score": r.get("score"),
+                "evidence_refs": r.get("evidenceRefs") or [],
+                "candidate_refs": [
+                    item.get("evidenceRef")
+                    for item in (r.get("retrievalCandidates") or [])
+                    if item.get("evidenceRef")
+                ],
+            }
+            for r in reqs
         ],
     }
 
@@ -572,7 +613,31 @@ def judge(relation: str, before: dict, after: dict) -> list[str]:
                 note("eligibility",
                      f"eligibility worsened: {before['eligibility']} -> {after['eligibility']}")
     elif relation == "MR5":
-        not_below("coverage")
+        # MR5 adds evidence for one selected unmet requirement. Other
+        # requirements may be re-ranked by retrieval, so aggregate coverage
+        # is not the relation under test. Compare only the target requirement.
+        target_id = before.get("target_requirement_id") or after.get("target_requirement_id")
+        before_req = next((r for r in before.get("requirements", [])
+                           if str(r.get("id")) == str(target_id)), None)
+        after_req = next((r for r in after.get("requirements", [])
+                          if str(r.get("id")) == str(target_id)), None)
+        if before_req is None or after_req is None:
+            note("unknown", f"target requirement {target_id!r} missing from response")
+        else:
+            status_order = {"not_met": 0, "unknown": 1, "not_applicable": 0,
+                            "met": 2}
+            a = status_order.get(before_req.get("status"))
+            b = status_order.get(after_req.get("status"))
+            if a is not None and b is not None and b < a:
+                note("unknown", f"target status worsened: {before_req.get('status')} -> {after_req.get('status')}")
+            try:
+                score_before = float(before_req.get("score"))
+                score_after = float(after_req.get("score"))
+            except (TypeError, ValueError):
+                pass
+            else:
+                if score_after < score_before - EPS:
+                    note("requirement_status", f"target score decreased: {score_before} -> {score_after}")
     elif relation == "MR6":
         same("profile_match")
     return bad
@@ -615,7 +680,10 @@ async def measure(session, relation, cv_id, jd_id, ctx=None):
             code, body = match(session, clone_id, jd_id)
         if code != 200:
             return None, code, str(body)[:300]
-        return observed(body), code, None
+        result = observed(body)
+        if relation == "MR5":
+            result["target_requirement_id"] = (ctx or {}).get("mr5_target_id")
+        return result, code, None
     finally:
         if clone_id:
             try:
@@ -636,6 +704,7 @@ async def run(limit: int, baseline: Path, checkpoint: Path, out: Path, seed: int
     login(session)
 
     tally = {r: {"held": 0, "vacuous": 0, "violations": 0, "skipped": 0, "errors": 0,
+                 "unstable": 0,
                  "violations_by_component": {}}
              for r in relations}
     records = []
@@ -650,11 +719,12 @@ async def run(limit: int, baseline: Path, checkpoint: Path, out: Path, seed: int
         # the BM25 corpus (ParadeDB keeps deleted rows until vacuum), so a CV
         # clone must never sit between a JD control and the JD relations it is
         # the control for.
-        for side, ctrl in (("jd", "MR0"), ("cv", "MR0_CV")):
+        for side, default_ctrl in (("jd", "MR0"), ("cv", "MR0_CV")):
             group = [r for r in relations
                      if (r in JD_SIDE) == (side == "jd")]
             if not group:
                 continue
+            ctrl = "MR5_CONTROL" if side == "cv" and "MR5" in group else default_ctrl
             try:
                 before, _, detail = await measure(session, ctrl, cv_id, jd_id)
             except Exception as err:                    # noqa: BLE001
@@ -668,8 +738,29 @@ async def run(limit: int, baseline: Path, checkpoint: Path, out: Path, seed: int
 
             # What the control saw, so a mutation can be aimed rather than guessed.
             ctx = {"control": before, "jd_id": jd_id,
-                   "labels": await requirement_labels(jd_id)}
+                   "labels": await requirement_labels(jd_id),
+                   "resume_evidence_texts": await resume_evidence_texts(cv_id),
+                   "raw_text": await resume_raw_text(cv_id)}
             for relation in group:
+                if relation == "MR5":
+                    try:
+                        repeated_control, _, repeat_detail = await measure(
+                            session, "MR5_CONTROL", cv_id, jd_id
+                        )
+                    except Exception as err:  # noqa: BLE001
+                        repeated_control = None
+                        repeat_detail = f"{type(err).__name__}: {err}"[:300]
+                    if repeated_control is None:
+                        tally[relation]["errors"] += 1
+                        records.append({"pair_id": pair_id, "relation": relation,
+                                        "outcome": "error", "detail": repeat_detail})
+                        continue
+                    if repeated_control != before:
+                        tally[relation]["unstable"] += 1
+                        records.append({"pair_id": pair_id, "relation": relation,
+                                        "outcome": "unstable_control",
+                                        "before": before, "repeat_control": repeated_control})
+                        continue
                 try:
                     after, code, detail = await measure(
                         session, relation, cv_id, jd_id, ctx)
@@ -725,7 +816,7 @@ async def run(limit: int, baseline: Path, checkpoint: Path, out: Path, seed: int
 
     summary = {"n": len(sample), "relations": tally, "seed": seed,
                "seconds": round(time.time() - started, 1),
-               "control": "identity clone measured in the same run, per side, no cross-side interleaving"}
+               "control": "identity clone measured in the same run, per side, no cross-side interleaving; MR5 compares the targeted requirement and repeats its matched empty-raw-text control, excluding unstable pairs"}
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"summary": summary, "records": records},
                               ensure_ascii=False, indent=1), encoding="utf-8")

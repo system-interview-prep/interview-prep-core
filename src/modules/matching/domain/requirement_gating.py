@@ -163,6 +163,19 @@ _NAMED_LANGUAGE = re.compile(
 )
 
 
+_APPLIED_WORK = re.compile(
+    r"\b(?:tung|biet|co kinh nghiem|co kha nang)\s+(?:"
+    r"trien khai|cai dat|xay dung|thiet ke|van hanh|tich hop|ket noi|"
+    r"kiem thu|kiem tra|kiem chung|phan tich|giam sat|"
+    r"xu ly|chuyen doi|chuyen|gioi han|phan quyen|cau hinh|tu dong hoa|"
+    r"do luong|danh gia|toi uu|dung|su dung)\s+"
+    r"|\b(?:experience|ability)\s+(?:(?:with|in|to)\s+)?(?:"
+    r"deploy\w*|implement\w*|build\w*|design\w*|integrat\w*|"
+    r"test\w*|debug\w*|verif\w*|configur\w*|monitor\w*)\s+",
+    re.I,
+)
+
+
 # Voice and delivery.  Real conditions for a phone-facing role, but assessed
 # in an interview, never from a document.
 _VOICE = re.compile(
@@ -241,7 +254,7 @@ def _apply_reading(decision: GateDecision, text: str, reading: GateReading) -> G
     """
     if reading.relation in {"objective", "unsure"}:
         return decision
-    if _OBJECTIVE_ANCHOR.search(text) or _NAMED_LANGUAGE.search(text):
+    if _OBJECTIVE_ANCHOR.search(text) or _NAMED_LANGUAGE.search(text) or _APPLIED_WORK.search(text):
         return decision
     reason = {
         "soft_signal": "judge_attitude_not_verifiable_from_cv",
@@ -272,6 +285,7 @@ def _classify_by_rules(raw_label: str) -> GateDecision:
         _SOFT_SIGNAL.search(text)
         and not _OBJECTIVE_ANCHOR.search(text)
         and not _NAMED_LANGUAGE.search(text)
+        and not _APPLIED_WORK.search(text)
     ):
         return GateDecision("soft_signal", "attitude_not_verifiable_from_cv")
 

@@ -39,10 +39,18 @@ class TaxonomyAdminService:
 
     async def versions(self) -> list[dict]:
         result = await self.db.execute(
-            text("SELECT version, priority, is_active, published_at FROM taxonomy_versions ORDER BY priority DESC, version DESC")
+            text(
+                "SELECT version, priority, is_active, published_at FROM taxonomy_versions "
+                "ORDER BY priority DESC, version DESC"
+            )
         )
         return [
-            {"version": row["version"], "priority": row["priority"], "isActive": row["is_active"], "publishedAt": row["published_at"]}
+            {
+                "version": row["version"],
+                "priority": row["priority"],
+                "isActive": row["is_active"],
+                "publishedAt": row["published_at"],
+            }
             for row in result.mappings().all()
         ]
 

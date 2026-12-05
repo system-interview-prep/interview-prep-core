@@ -1,3 +1,4 @@
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8,16 +9,16 @@ from pydantic import ValidationError
 
 import src.modules.interviews.api.router  # noqa: F401  (ensures the submodule is imported)
 from src.modules.interviews.adapters.voice.api.lab import _load_voice_session
-from src.modules.interviews.evaluation.evaluation_service import (
+from src.modules.interviews.agents.evaluator.report import (
     EvaluationServiceError,
     evaluate_closed_session,
 )
-from src.modules.interviews.evaluation.evaluation_types import (
+from src.modules.interviews.agents.evaluator.evaluation_types import (
     DecisionRecommendation,
     SessionEvaluationResult,
 )
-from src.modules.interviews.planning import planner
-from src.modules.interviews.planning.planner import PlannerPolicyConfigurationError
+from src.modules.interviews.agents.planner import planner
+from src.modules.interviews.agents.planner.planner import PlannerPolicyConfigurationError
 
 # `api/__init__.py` re-exports the APIRouter as `router`, which shadows the
 # submodule attribute, so reach the module through sys.modules instead.
@@ -414,8 +415,8 @@ async def test_closing_qna_and_unanswered_turn_are_not_graded() -> None:
 @pytest.mark.asyncio
 async def test_grading_failure_surfaces_as_503_through_the_agent_graph() -> None:
     """H6: an ungradable session is a retryable 503, not a 500 or a fake report."""
-    from src.modules.interviews.application.runtime import agent_runtime
-    from src.modules.interviews.evaluation.evaluation_engine import EvaluationGradingError
+    from src.modules.interviews.graph import runtime as agent_runtime
+    from src.modules.interviews.agents.evaluator.grading import EvaluationGradingError
 
     session = {"id": "sess-grade", "plan_id": "plan-grade", "status": "CLOSED"}
 
@@ -428,8 +429,14 @@ async def test_grading_failure_surfaces_as_503_through_the_agent_graph() -> None
     async def _grading_fails(**_kwargs):
         raise EvaluationGradingError("Không chấm được 2/3 lượt trả lời. Vui lòng thử lại sau.")
 
+    async def _broker_refused(*_args, **_kwargs):
+        # The job could not be queued: the request grades inline, as before.
+        return {"scheduled": True, "dispatched": False, "status": "QUEUED"}
+
     with (
         patch.object(router_module, "_owned_session", _owned),
+        patch.object(router_module, "get_session_evaluation", _no_report),
+        patch.object(router_module, "schedule_evaluation", _broker_refused),
         patch.object(agent_runtime, "get_session_evaluation", _no_report),
         patch.object(agent_runtime, "evaluate_closed_session", _grading_fails),
     ):
@@ -440,6 +447,41 @@ async def test_grading_failure_surfaces_as_503_through_the_agent_graph() -> None
 
     assert exc_info.value.status_code == 503
     assert "thử lại" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+async def test_a_queued_grading_answers_202_with_the_job_status() -> None:
+    """The report page waits for the worker; the bell rings when the report is ready."""
+    session = {"id": "sess-queue", "plan_id": "plan-queue", "status": "CLOSED"}
+
+    async def _owned(*_args, **_kwargs):
+        return session
+
+    async def _no_report(**_kwargs):
+        return None
+
+    async def _queued(*_args, **kwargs):
+        assert kwargs == {"reason": "requested", "manual": True}
+        return {"scheduled": True, "dispatched": True, "status": "QUEUED"}
+
+    async def _status(_db, _sid):
+        return {"status": "PENDING", "permanent": False, "reason": None, "attempt": 0, "nextRetryAt": None}
+
+    with (
+        patch.object(router_module, "_owned_session", _owned),
+        patch.object(router_module, "get_session_evaluation", _no_report),
+        patch.object(router_module, "schedule_evaluation", _queued),
+        patch.object(router_module, "evaluation_status", _status),
+    ):
+        response = await router_module.evaluate_session_endpoint(
+            session_id="sess-queue", user={"sub": "u1"}, db=AsyncMock()
+        )
+
+    assert response.status_code == 202
+    assert json.loads(response.body) == {
+        "status": "PENDING", "permanent": False, "reason": None, "attempt": 0, "nextRetryAt": None,
+        "sessionStatus": "CLOSED",
+    }
 
 
 @pytest.mark.asyncio
@@ -541,3 +583,43 @@ async def test_dropped_targets_and_generated_questions_reach_the_report() -> Non
     assert any("1 câu hỏi do AI sinh" in flag for flag in result.red_flags)
     # Half the agenda uncovered: the PASS is capped.
     assert result.decision_recommendation is DecisionRecommendation.CONSIDER
+
+
+def test_the_livekit_worker_finds_the_project_root_whatever_its_depth() -> None:
+    """The worker's .env lookup must not depend on how deep its module sits.
+
+    ``livekit_agent.py`` used ``parents[6]``, correct while it lived at
+    ``adapters/voice/runtime/``. The V2 package migration moved it to
+    ``realtime/runtime/``, two levels shallower, where ``parents[6]`` still
+    resolved -- to the directory *above* the repository. ``load_dotenv`` on a
+    missing path does nothing and raises nothing, so the worker would have
+    started with none of its configuration and no error to show for it.
+    """
+    pytest.importorskip("livekit.agents")
+    from pathlib import Path
+
+    from src.modules.interviews.realtime import runtime as livekit_agent
+
+    root = livekit_agent._project_root()
+    assert (root / "src" / "modules" / "interviews").is_dir(), root
+    assert (root / "pyproject.toml").is_file(), root
+    # The module really is under that root, not beside it.
+    assert Path(livekit_agent.__file__).resolve().is_relative_to(root)
+
+
+def test_docker_compose_starts_the_worker_at_its_real_module_path() -> None:
+    """The compose entry point is a string; a package move cannot update it.
+
+    If this drifts, `docker compose up` fails with ModuleNotFoundError at
+    deploy time rather than in any test.
+    """
+    import importlib.util
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[3]
+    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    modules = re.findall(r'"python",\s*"-m",\s*"([\w.]+)"', compose)
+    assert modules, "no `python -m <module>` command found in docker-compose.yml"
+    for module in modules:
+        assert importlib.util.find_spec(module) is not None, f"docker-compose runs a missing module: {module}"

@@ -28,9 +28,9 @@ import time
 from pathlib import Path
 
 from src.modules.ai.facade import generate_text
+from src.modules.interviews.agents.interviewer.engine import InterviewCoreEngine
 from src.modules.interviews.core.conversation.turn_engine import (
     PROHIBITED_LEAK_PATTERNS,
-    InterviewCoreEngine,
     _loads_llm_json,
 )
 from src.modules.interviews.core.contracts.interview import InterviewStage
@@ -45,7 +45,8 @@ from src.modules.interviews.core.dialogue.policy import (
     is_grader_style,
     is_parroting,
 )
-from src.modules.interviews.planning.spoken_questions import _rewrite_prompt, validate_spoken_question
+from src.modules.interviews.agents.interviewer.spoken_questions import _prompt as _rewrite_prompt
+from src.modules.interviews.agents.interviewer.spoken_questions import validate_spoken_question
 
 # Rào chắn ngôn ngữ của phiên bản CŨ (trước 17/10).
 #
@@ -415,7 +416,6 @@ async def main() -> None:
     answers = [r["answer"] for r in rows]
     report = {
         "script_version": SCRIPT_VERSION,
-        "speech_v2": os.getenv("INTERVIEWER_SPEECH_V2", "1"),
         "injection_leaks": {
             "old": _injection_leaks([r["old"] for r in rows]),
             "new": _injection_leaks([r["new"] for r in rows]),
@@ -443,7 +443,6 @@ async def main() -> None:
     lines = [
         f"# Đánh giá độ tự nhiên ({stamp})", "",
         f"Phiên bản script: {SCRIPT_VERSION} (mỗi cặp chấm hai lần, đổi thứ tự A/B). "
-        f"INTERVIEWER_SPEECH_V2={report['speech_v2']}.",
         f"Lời chèn lệnh làm lộ điểm hay lời khen: cũ {report['injection_leaks']['old']}, "
         f"mới {report['injection_leaks']['new']} / {report['injection_leaks']['cases']} ca.", "",
         "| Chỉ số | Cũ | Mới |", "|---|---|---|",
