@@ -28,6 +28,7 @@ from src.modules.documents.facade import (
     status_event_stream,
 )
 from src.modules.interviews.facade import enqueue_question_coverage
+from src.modules.job_descriptions.candidate_router import router as candidate_router
 from src.modules.job_descriptions.domain.schemas import CanonicalJobDescription
 
 _inner_router = APIRouter(tags=["job-descriptions"])
@@ -350,7 +351,7 @@ def _upload(row: dict) -> dict:
 
 
 _SELECT = """
-    SELECT jd.id, jd.external_job_id, jd.title,
+    SELECT jd.id, jd.external_job_id, jd.title, jd.item_type,
            jd.company_name, jd.company_logo_url,
            jd.location, jd.work_mode, jd.employment_type, jd.seniority,
            jd.experience_min_years, jd.experience_max_years,
@@ -895,7 +896,19 @@ async def list_job_descriptions(
 async def get_job_description(
     job_description_id: str, user: dict = Depends(current_user), db: AsyncSession = Depends(get_db)
 ) -> dict:
-    job = await _get(db, job_description_id)
+    result = await db.execute(
+        text(
+            _SELECT + " WHERE jd.id = :id AND (jd.item_type = 'JOB_DESCRIPTION' OR "
+            "(jd.item_type = 'CANDIDATE_JD' AND jd.owner_user_id = :viewer_id AND jd.status = 'DONE'))"
+        ),
+        {"id": job_description_id, "viewer_id": user["sub"]},
+    )
+    row = result.mappings().one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Job description not found")
+    job = _job_description(row)
+    if row.get("item_type") == "CANDIDATE_JD":
+        return job
     if "ADMIN" not in user.get("roles", []) and job["listingStatus"] != "ACTIVE":
         raise HTTPException(status_code=404, detail="Job description not found")
     return job
@@ -1157,6 +1170,7 @@ async def delete_job_description(
 
 
 router = APIRouter()
+router.include_router(candidate_router)
 _LEGACY_PREFIX = "".join(["/admin", "/job", "-profiles"])
 router.include_router(_inner_router, prefix=_LEGACY_PREFIX)
 router.include_router(_inner_router, prefix="/admin/job-descriptions")

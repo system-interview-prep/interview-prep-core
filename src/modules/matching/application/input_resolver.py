@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.trace_logging import trace_event
+from src.modules.job_descriptions.access import job_access_condition
 from src.modules.job_descriptions.schemas import CanonicalJobDescription
 from src.modules.matching.domain.adapters import job_description_to_matching_job
 from src.modules.matching.domain.schemas import (
@@ -62,15 +63,14 @@ async def resolve_resume(db: AsyncSession, cv_id: str, *, owner_id: str | None) 
         detail=f"CV '{cv_id}' chưa hoàn thành bóc tách hoặc thiếu dữ liệu phân tích.",
     )
 
-async def resolve_job(db: AsyncSession, job_id: str) -> CanonicalJob:
+async def resolve_job(db: AsyncSession, job_id: str, *, viewer_id: str | None = None) -> CanonicalJob:
     res = await db.execute(
         text(
             "SELECT id, title, keywords, description, requirements, structured_data, status, "
             "active_version_id "
-            "FROM job_descriptions WHERE id = :id AND item_type = 'JOB_DESCRIPTION' "
-            "AND listing_status = 'ACTIVE'"
+            "FROM job_descriptions WHERE id = :id AND " + job_access_condition()
         ),
-        {"id": job_id},
+        {"id": job_id, "viewer_id": viewer_id},
     )
     row = res.mappings().one_or_none()
     if not row:

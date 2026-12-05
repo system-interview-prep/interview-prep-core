@@ -45,6 +45,7 @@ from src.modules.interviews.agents.planner.planner_config import (
     resolve_strict_hands_on_precedence,
 )
 from src.modules.interviews.agents.planner.evidence import extract_project_evidences
+from src.modules.job_descriptions.access import job_access_condition
 from src.modules.job_descriptions.schemas import CanonicalJobDescription
 from src.modules.matching.facade import (
     canonical_job_from_description,
@@ -1129,15 +1130,13 @@ async def _load_job(
     user: dict,
     job_id: str,
 ) -> CanonicalJob:
-    filters = ["id = :id", "item_type = 'JOB_DESCRIPTION'"]
-    if "ADMIN" not in user.get("roles", []):
-        filters.append("listing_status = 'ACTIVE'")
+    allowed_job = job_access_condition(allow_inactive_catalog="ADMIN" in user.get("roles", []))
     result = await db.execute(
         text(
-            "SELECT structured_data, active_version_id FROM job_descriptions WHERE "
-            + " AND ".join(filters)
+            "SELECT structured_data, active_version_id FROM job_descriptions WHERE id = :id AND "
+            + allowed_job
         ),
-        {"id": job_id},
+        {"id": job_id, "viewer_id": user["sub"]},
     )
     row = result.mappings().one_or_none()
     if row is None:
