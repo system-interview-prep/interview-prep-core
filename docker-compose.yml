@@ -23,12 +23,14 @@ services:
     ports: ["127.0.0.1:${POSTGRES_HOST_PORT:-${POSTGRES_PORT:-5432}}:5432"]
     volumes: ["pgdata:/var/lib/postgresql/data"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U user -d matching_db"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "user", "-d", "matching_db"]
       interval: 5s
       timeout: 5s
       retries: 10
 
   backend:
+    image: &backend-image interview-prep-core-backend:latest
+    pull_policy: build
     build:
       context: .
       target: api
@@ -67,7 +69,8 @@ services:
     # does not drop live calls. It does not hot-reload: restart this service
     # after changing src/modules/interviews/realtime/* or adapters/voice/*.
     # Reuses the backend image (same api target) instead of building a second one.
-    image: interview-prep-core-backend:latest
+    image: *backend-image
+    pull_policy: never
     env_file:
       - path: .env
         required: false
@@ -109,7 +112,8 @@ services:
 
   voice-eval:
     profiles: ["tools"]
-    image: interview-prep-core-backend:latest
+    image: *backend-image
+    pull_policy: never
     env_file:
       - path: .env
         required: false
