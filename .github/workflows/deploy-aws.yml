@@ -214,6 +214,7 @@ jobs:
             echo "document=$(value DeployDocumentName)"
             echo "repository=$(value EcrRepositoryUri)"
             echo "url=$(value ApiUrl)"
+            echo "public_ip=$(value PublicIp)"
           } >> "$GITHUB_OUTPUT"
 
       - name: Check that the image exists
@@ -262,10 +263,23 @@ jobs:
       - name: Smoke test
         env:
           API_URL: ${{ steps.stack.outputs.url }}
+          PUBLIC_IP: ${{ steps.stack.outputs.public_ip }}
         run: |
-          # /health: the process answers. /health/interview: it also reaches the database.
+          # SSM already checks API health and its dependencies. Probe the public
+          # edge over HTTP here so a pending DNS change or TLS certificate cannot
+          # make a healthy deployment fail its smoke test.
+          API_HOST="${API_URL#https://}"
+          if [ -z "$PUBLIC_IP" ]; then echo "::error::Stack has no PublicIp output"; exit 1; fi
           for path in /health /health/interview; do
-            curl -fsS -o /dev/null -w "%{http_code} $path\n" \
-              --retry 10 --retry-delay 6 --retry-all-errors --max-time 20 "$API_URL$path"
+            result="$(curl -sS -o /dev/null -w "%{http_code} %{redirect_url}" \
+              --resolve "$API_HOST:80:$PUBLIC_IP" \
+              --retry 10 --retry-delay 6 --retry-all-errors --max-time 20 "http://$API_HOST$path")"
+            status="${result%% *}"
+            redirect="${result#* }"
+            if [ "$status" != 308 ] || [ "$redirect" != "https://$API_HOST$path" ]; then
+              echo "::error::Unexpected HTTP response from $PUBLIC_IP for $path: $result"
+              exit 1
+            fi
+            echo "$status $path -> $redirect"
           done
-          echo "Deployed $IMAGE_TAG to $API_URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "Deployed $IMAGE_TAG to $API_URL; HTTP redirects verified via $PUBLIC_IP (DNS-independent)" >> "$GITHUB_STEP_SUMMARY"
