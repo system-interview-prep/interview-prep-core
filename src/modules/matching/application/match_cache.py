@@ -48,7 +48,9 @@ logger = logging.getLogger(__name__)
 # 11: soft-signal lines ("năng động, sáng tạo") no longer score; they drop to
 # context like the other lines a CV cannot evidence. Entries written before
 # this carry a fit score lowered by requirements nobody could meet.
-CACHE_VERSION = "12"
+# 13: requirement-coverage semantic inputs are case-folded before embedding.
+# Entries stored before that normalization must not mask recomputation.
+CACHE_VERSION = "13"
 # Taxonomy aliases and embeddings live outside the request; refresh eventually.
 MAX_AGE = timedelta(days=30)
 

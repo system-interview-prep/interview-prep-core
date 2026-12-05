@@ -317,55 +317,38 @@ def mr5_cv(parsed, raw_text, ctx):
     return parsed, raw_text + "\n" + line
 
 
-def _upper(value):
-    return value.upper() if isinstance(value, str) else value
-
-
 def mr6_cv(parsed, raw_text, ctx):
-    # Case and whitespace only, on BOTH halves of the input. raw_text feeds the
-    # sparse index; the parsed labels feed the embedding. Mutating raw_text
-    # alone left the dense half untouched, so the relation tested half a system.
+    """Change CV letter case only and keep character offsets stable."""
     for claim in parsed.get("skills") or []:
-        concept = claim.get("concept")
-        if isinstance(concept, dict):
-            concept["label"] = _upper(concept.get("label"))
+        if isinstance(claim, dict):
+            if isinstance(claim.get("rawLabel"), str):
+                claim["rawLabel"] = claim["rawLabel"].lower()
+            concept = claim.get("concept")
+            if isinstance(concept, dict) and isinstance(concept.get("label"), str):
+                concept["label"] = concept["label"].lower()
     for item in parsed.get("careerClassifications") or []:
-        if isinstance(item, dict):
-            item["label"] = _upper(item.get("label"))
+        if isinstance(item, dict) and isinstance(item.get("label"), str):
+            item["label"] = item["label"].lower()
     for project in parsed.get("projects") or []:
         if isinstance(project, dict):
-            project["name"] = _upper(project.get("name"))
-            project["description"] = _upper(project.get("description"))
+            for key in ("name", "description"):
+                if isinstance(project.get(key), str):
+                    project[key] = project[key].lower()
     for employment in parsed.get("employment") or []:
         if not isinstance(employment, dict):
             continue
         if isinstance(employment.get("responsibilities"), list):
             employment["responsibilities"] = [
-                _upper(t) for t in employment["responsibilities"]
+                value.lower() if isinstance(value, str) else value
+                for value in employment["responsibilities"]
             ]
         for achievement in employment.get("achievements") or []:
-            if isinstance(achievement, dict):
-                achievement["text"] = _upper(achievement.get("text"))
-
-    # The evidence spans carry the CV text too, and leaving them in their
-    # original case hands the system a CV whose raw_text and whose spans
-    # disagree - a different CV, not the same one in capitals.
-    # MR6_FOLD_EVIDENCE=1 folds them as well, so the relation delivers what
-    # it claims to deliver.
-    if os.environ.get("MR6_FOLD_EVIDENCE") == "1":
-        for span in parsed.get("evidence") or []:
-            if isinstance(span, dict):
-                span["text"] = _upper(span.get("text"))
-    # Collapsing whitespace shifts every character offset in raw_text while
-    # the evidence spans keep the offsets they were given, so the CV that
-    # reaches the system is internally inconsistent. A difference in score may
-    # then be the system noticing that, not the system being case sensitive.
-    # MR6_CASE_ONLY=1 drops the collapsing so the two can be told apart.
-    if os.environ.get("MR6_CASE_ONLY") == "1":
-        return parsed, raw_text.upper()
-    collapsed = re.sub(r"[ \t]+", " ", raw_text)
-    collapsed = re.sub(r"\n{3,}", "\n\n", collapsed)
-    return parsed, collapsed.upper()
+            if isinstance(achievement, dict) and isinstance(achievement.get("text"), str):
+                achievement["text"] = achievement["text"].lower()
+    for span in parsed.get("evidence") or []:
+        if isinstance(span, dict) and isinstance(span.get("text"), str):
+            span["text"] = span["text"].lower()
+    return parsed, raw_text.lower()
 
 
 class Skip(Exception):

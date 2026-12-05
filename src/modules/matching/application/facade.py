@@ -1341,12 +1341,14 @@ class MatchingFacade:
             ScoredRequirement(
                 requirement_id=item.requirement_id,
                 priority=item.priority,
-                text=_requirement_label(item),
+                # The dense embedding provider is case-sensitive. Fold both
+                # sides before scoring so case-only edits to a CV are inert.
+                text=_requirement_label(item).casefold(),
             )
             for item in payload.job.requirements
         ]
         spans = [
-            ScoredSpan(evidence_id=item.evidence_id, text=item.text)
+            ScoredSpan(evidence_id=item.evidence_id, text=item.text.casefold())
             for item in payload.resume.evidence
             if item.text and not (item.source_block_id or "").startswith("matching-requirement:")
         ]
