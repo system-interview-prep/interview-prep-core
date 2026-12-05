@@ -1,4 +1,4 @@
-"""Sample job descriptions: IT postings collected from TopCV (dev fixtures)."""
+"""Idempotent sample job descriptions collected from TopCV for demo feeds."""
 
 import json
 from collections.abc import Callable

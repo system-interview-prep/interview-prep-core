@@ -73,7 +73,7 @@ ParadeDB cung cấp BM25 cho lexical ranking, còn pgvector lưu embedding từ 
 
 | Biến | Khi nào cần | Thiếu thì |
 |---|---|---|
-| `QUESTION_BANK_SEED_ENABLED=true` | Mọi môi trường demo khi `APP_ENV` không phải dev/test | Question Bank rỗng → mọi phiên trả 409 `question_bank_insufficient` |
+| `QUESTION_BANK_SEED_ENABLED=true` | Mọi môi trường demo khi `APP_ENV` không phải dev/test. Stack AWS production tự bật biến này để seed Question Bank và JD mẫu. | Question Bank rỗng → mọi phiên trả 409 `question_bank_insufficient` |
 | `OPENAI_API_KEY` | Luôn luôn (người phỏng vấn + chấm điểm) | Không có câu hỏi follow-up, không chấm được báo cáo |
 | `AI_REQUEST_TIMEOUT_SECONDS` | Tuỳ chọn (mặc định 90) | — |
 | `QUESTION_GENERATION_ENABLED` | Tuỳ chọn (mặc định `true`) | Khi `false`: skill JD không có câu hỏi (kể cả fallback skill rộng hơn / theo vai trò) bị bỏ và báo "chưa phủ", thay vì để LLM sinh câu `IN_REVIEW` |

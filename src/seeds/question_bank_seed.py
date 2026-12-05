@@ -1,9 +1,8 @@
-"""Idempotent dev/demo seed for the Question Bank.
+"""Idempotent curated seed for the Question Bank.
 
 Creates eligible (APPROVED + rubric + taxonomy mapping) questions for every
 competency currently required by session_competency_targets, so that
-POST /api/v1/interviews/sessions/{id}/questions/select succeeds in a local
-development environment.
+POST /api/v1/interviews/sessions/{id}/questions/select succeeds.
 
 Lifecycle respected:
   InterviewQuestion (stable_key, no retired_at)
@@ -16,8 +15,8 @@ Lifecycle respected:
 Idempotency: every entity uses a deterministic stable_key / UUID derived from
 the question slug so repeated runs are safe (INSERT … ON CONFLICT DO NOTHING).
 
-DO NOT call this from production startup.  Wire it into `run_all_seeds` only
-in development / testing.
+Production can enable this seed with QUESTION_BANK_SEED_ENABLED=true. Stable
+seed keys and conflict-safe inserts make repeated startup seeding idempotent.
 """
 
 from __future__ import annotations
