@@ -15,12 +15,12 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["run_all_seeds", "seed_admin", "seed_taxonomy", "seed_question_bank", "seed_job_descriptions"]
 
-# Environments allowed to receive the dev fixtures (Question Bank, sample jobs).
-_FIXTURE_ENVIRONMENTS = frozenset({"development", "dev", "test", "testing", "local"})
+# Environments allowed to receive demo Question Bank and sample job fixtures by default.
+_DEVELOPMENT_ENVIRONMENTS = frozenset({"development", "dev", "test", "testing", "local"})
 
 
-def _fixtures_allowed(settings: Settings | None) -> bool:
-    """Decide whether dev/demo fixtures may be written.
+def _question_bank_seed_allowed(settings: Settings | None) -> bool:
+    """Use the explicit setting when present, otherwise allow development only.
 
     Fail closed when settings are unavailable: an unknown environment must never
     be assumed to be development. The previous version read a non-existent
@@ -33,7 +33,7 @@ def _fixtures_allowed(settings: Settings | None) -> bool:
     explicit = getattr(settings, "question_bank_seed_enabled", None)
     if explicit is not None:
         return bool(explicit)
-    return (settings.app_env or "").strip().lower() in _FIXTURE_ENVIRONMENTS
+    return (settings.app_env or "").strip().lower() in _DEVELOPMENT_ENVIRONMENTS
 
 
 async def run_all_seeds(
@@ -43,8 +43,9 @@ async def run_all_seeds(
     created_admin = await seed_admin(session_factory, settings)
     await seed_taxonomy(session_factory)
 
-    # Question Bank dev fixtures: only in non-production environments.
-    if _fixtures_allowed(settings):
+    # Production enables this seed gate in Compose. Both curated interview
+    # questions and sample JD listings are inserted idempotently.
+    if _question_bank_seed_allowed(settings):
         summary = await seed_question_bank(session_factory)
         newly_seeded = sum(summary.values())
         if newly_seeded:
