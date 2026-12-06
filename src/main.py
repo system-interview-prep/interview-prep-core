@@ -33,6 +33,7 @@ from src.modules.job_descriptions import build_module as build_job_descriptions_
 from src.modules.matching import build_module as build_matching_module
 from src.modules.notifications import build_module as build_notifications_module
 from src.modules.question_bank import build_module as build_question_bank_module
+from src.modules.system_feedback import build_module as build_system_feedback_module
 from src.modules.taxonomy import build_module as build_taxonomy_module
 from src.modules.user_cvs import build_module as build_user_cvs_module
 from src.modules.users import build_module as build_users_module
@@ -44,6 +45,7 @@ MODULES = [
     build_admin_module(),
     build_admin_users_module(),
     build_users_module(),
+    build_system_feedback_module(),
     build_user_cvs_module(),
     build_job_descriptions_module(),
     build_taxonomy_module(),
