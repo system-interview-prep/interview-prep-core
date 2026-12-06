@@ -74,11 +74,11 @@ POLICY_WEIGHTS = {
     # semantic factors add breadth and context, but are intentionally secondary
     # because they can overlap with requirement evidence.
     "balanced-v1": {
-        "requirement_coverage": 0.60,
+        "requirement_coverage": 0.80,
         "skill": 0.15,
         "experience": 0.05,
         "language": 0.05,
-        "semantic": 0.15,
+        "semantic": 0.20,
     },
     "skill-focus-v1": {
         "requirement_coverage": 0.50,
