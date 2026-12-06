@@ -769,7 +769,7 @@ Resources:
                   profiles: ["voice"]
                   container_name: intervia-core-voice-agent
                   working_dir: /app
-                  command: ["python", "-m", "src.modules.interviews.adapters.voice.runtime.livekit_agent", "start"]
+                  command: ["python", "-m", "src.modules.interviews.realtime.runtime", "start"]
                   volumes:
                     - /data/tts-cache:/var/cache/intervia-tts
                   init: true
