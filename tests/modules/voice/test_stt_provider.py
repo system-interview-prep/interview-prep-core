@@ -40,6 +40,92 @@ def test_qwen_provider_accepts_configurable_silence_endpoint():
     assert settings.silence_rms_threshold == 0.01
 
 
+def test_qwen_falls_back_to_assemblyai_by_default():
+    settings = stt_provider_settings(
+        {"LIVEKIT_STT_PROVIDER": "qwen", "QWEN_STT_BASE_URL": "http://qwen:8001"}
+    )
+    # A self-hosted Qwen outage must degrade the interview, not end it.
+    assert settings.fallback_provider == "assemblyai"
+    assert settings.fallback_model == "assemblyai/universal-3-5-pro"
+    assert settings.fallback_attempt_timeout == 10.0
+    assert settings.fallback_retry_interval == 30.0
+
+
+def test_assemblyai_primary_has_no_fallback_of_its_own():
+    assert stt_provider_settings({}).fallback_provider == ""
+
+
+@pytest.mark.parametrize("value", ["off", "none", "disabled", "", "0", "false", "OFF"])
+def test_qwen_fallback_can_be_switched_off(value):
+    settings = stt_provider_settings(
+        {
+            "LIVEKIT_STT_PROVIDER": "qwen",
+            "QWEN_STT_BASE_URL": "http://qwen:8001",
+            "LIVEKIT_STT_FALLBACK_PROVIDER": value,
+        }
+    )
+    assert settings.fallback_provider == ""
+
+
+def test_qwen_fallback_timings_are_configurable():
+    settings = stt_provider_settings(
+        {
+            "LIVEKIT_STT_PROVIDER": "qwen",
+            "QWEN_STT_BASE_URL": "http://qwen:8001",
+            "LIVEKIT_STT_FALLBACK_ATTEMPT_TIMEOUT": "4",
+            "LIVEKIT_STT_FALLBACK_RETRY_INTERVAL": "120",
+        }
+    )
+    assert settings.fallback_attempt_timeout == 4
+    assert settings.fallback_retry_interval == 120
+
+
+@pytest.mark.parametrize(
+    "env, message",
+    [
+        (
+            {"LIVEKIT_STT_FALLBACK_PROVIDER": "assemblyai"},
+            "must differ from LIVEKIT_STT_PROVIDER",
+        ),
+        (
+            {
+                "LIVEKIT_STT_PROVIDER": "qwen",
+                "QWEN_STT_BASE_URL": "http://qwen:8001",
+                "LIVEKIT_STT_FALLBACK_PROVIDER": "deepgram",
+            },
+            "must be 'assemblyai' or empty",
+        ),
+        (
+            {
+                "LIVEKIT_STT_PROVIDER": "qwen",
+                "QWEN_STT_BASE_URL": "http://qwen:8001",
+                "LIVEKIT_STT_FALLBACK_MODEL": "Qwen/Qwen3-ASR-1.7B",
+            },
+            "LIVEKIT_STT_FALLBACK_MODEL must be an AssemblyAI model",
+        ),
+        (
+            {
+                "LIVEKIT_STT_PROVIDER": "qwen",
+                "QWEN_STT_BASE_URL": "http://qwen:8001",
+                "LIVEKIT_STT_FALLBACK_ATTEMPT_TIMEOUT": "90",
+            },
+            "ATTEMPT_TIMEOUT must be between 2 and 60 seconds",
+        ),
+        (
+            {
+                "LIVEKIT_STT_PROVIDER": "qwen",
+                "QWEN_STT_BASE_URL": "http://qwen:8001",
+                "LIVEKIT_STT_FALLBACK_RETRY_INTERVAL": "1",
+            },
+            "RETRY_INTERVAL must be between 5 and 600 seconds",
+        ),
+    ],
+)
+def test_invalid_fallback_settings_fail_fast(env, message):
+    with pytest.raises(ValueError, match=message):
+        stt_provider_settings(env)
+
+
 @pytest.mark.parametrize(
     "env, message",
     [

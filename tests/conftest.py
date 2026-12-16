@@ -142,11 +142,15 @@ def _no_provider_key(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     from src.modules.ai import facade
 
     # Hold the real function: a test may replace facade._client with a stub.
+    # _no_live_interview_model runs first and does exactly that, so the stub has
+    # no cache to clear; clearing it unconditionally raised AttributeError at
+    # the setup of every test in the suite.
     cached_client = facade._client
+    clear_cache = getattr(cached_client, "cache_clear", lambda: None)
     monkeypatch.setattr(get_settings(), "openai_api_key", None)
-    cached_client.cache_clear()
+    clear_cache()
     yield
-    cached_client.cache_clear()
+    clear_cache()
 
 
 @pytest.fixture(autouse=True)

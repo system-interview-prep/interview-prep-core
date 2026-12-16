@@ -15,6 +15,60 @@ class STTProviderSettings:
     chunk_size_seconds: float = 1.0
     endpoint_silence_seconds: float = 0.8
     silence_rms_threshold: float = 0.008
+    #: Provider used when the primary one fails mid-session. Empty disables the
+    #: fallback, which means an outage of the primary ends the interview.
+    fallback_provider: str = ""
+    fallback_model: str = ""
+    #: How long one provider may stall before the adapter moves to the next.
+    fallback_attempt_timeout: float = 10.0
+    #: How long to wait before probing a provider that was marked unavailable.
+    fallback_retry_interval: float = 30.0
+
+
+_DISABLED_FALLBACK = {"", "off", "none", "disabled", "0", "false"}
+
+
+def _fallback_settings(values: Mapping[str, str], primary: str) -> dict:
+    """Parse the secondary provider used when ``primary`` fails mid-session."""
+    default = "assemblyai" if primary == "qwen" else ""
+    provider = values.get("LIVEKIT_STT_FALLBACK_PROVIDER", default).strip().lower()
+    if provider in _DISABLED_FALLBACK:
+        return {}
+    if provider == primary:
+        raise ValueError("LIVEKIT_STT_FALLBACK_PROVIDER must differ from LIVEKIT_STT_PROVIDER")
+    if provider != "assemblyai":
+        # Qwen is self-hosted: a second Qwen would share the outage, and no
+        # other adapter exists. Only AssemblyAI can stand in.
+        raise ValueError("LIVEKIT_STT_FALLBACK_PROVIDER must be 'assemblyai' or empty")
+
+    model = values.get("LIVEKIT_STT_FALLBACK_MODEL", "assemblyai/universal-3-5-pro").strip()
+    if not model.startswith("assemblyai/"):
+        raise ValueError("LIVEKIT_STT_FALLBACK_MODEL must be an AssemblyAI model")
+
+    try:
+        attempt_timeout = float(values.get("LIVEKIT_STT_FALLBACK_ATTEMPT_TIMEOUT", "10.0"))
+    except ValueError as error:
+        raise ValueError(
+            "LIVEKIT_STT_FALLBACK_ATTEMPT_TIMEOUT must be between 2 and 60 seconds"
+        ) from error
+    if not 2 <= attempt_timeout <= 60:
+        raise ValueError("LIVEKIT_STT_FALLBACK_ATTEMPT_TIMEOUT must be between 2 and 60 seconds")
+
+    try:
+        retry_interval = float(values.get("LIVEKIT_STT_FALLBACK_RETRY_INTERVAL", "30.0"))
+    except ValueError as error:
+        raise ValueError(
+            "LIVEKIT_STT_FALLBACK_RETRY_INTERVAL must be between 5 and 600 seconds"
+        ) from error
+    if not 5 <= retry_interval <= 600:
+        raise ValueError("LIVEKIT_STT_FALLBACK_RETRY_INTERVAL must be between 5 and 600 seconds")
+
+    return {
+        "fallback_provider": provider,
+        "fallback_model": model,
+        "fallback_attempt_timeout": attempt_timeout,
+        "fallback_retry_interval": retry_interval,
+    }
 
 
 def stt_provider_settings(env: Mapping[str, str] | None = None) -> STTProviderSettings:
@@ -28,7 +82,9 @@ def stt_provider_settings(env: Mapping[str, str] | None = None) -> STTProviderSe
             raise ValueError(
                 "LIVEKIT_STT_MODEL must be an AssemblyAI model when LIVEKIT_STT_PROVIDER=assemblyai"
             )
-        return STTProviderSettings(provider=provider, model=model)
+        # AssemblyAI is already the stand-in; there is nothing further to fall
+        # back to, so an explicit fallback here is still parsed and rejected.
+        return STTProviderSettings(provider=provider, model=model, **_fallback_settings(values, provider))
 
     if provider == "qwen":
         base_url = values.get("QWEN_STT_BASE_URL", "").strip().rstrip("/")
@@ -64,6 +120,7 @@ def stt_provider_settings(env: Mapping[str, str] | None = None) -> STTProviderSe
             chunk_size_seconds=chunk_size_seconds,
             endpoint_silence_seconds=endpoint_silence_seconds,
             silence_rms_threshold=silence_rms_threshold,
+            **_fallback_settings(values, provider),
         )
 
     raise ValueError("LIVEKIT_STT_PROVIDER must be 'assemblyai' or 'qwen'")

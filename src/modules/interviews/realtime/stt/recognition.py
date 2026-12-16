@@ -4,10 +4,13 @@ import logging
 import os
 
 from livekit.agents import TurnHandlingOptions, inference, room_io
+from livekit.agents import stt as agent_stt
 from livekit.agents.voice.turn import EndpointingOptions
 
 from ..speech.language import assemblyai_stream_options
 from .qwen import QwenStreamingSTT
+
+logger = logging.getLogger(__name__)
 
 
 def recognition_language(locale: str) -> str:
@@ -17,12 +20,12 @@ def recognition_language(locale: str) -> str:
     return "vi" if locale.lower().startswith("vi") else "en"
 
 
-def create_stt(settings, language: str, context: str = "", *, telemetry=None):
-    if settings.provider == "qwen":
+def _single_stt(provider: str, model: str, settings, language: str, context: str, telemetry):
+    if provider == "qwen":
         # The official demo API does not accept context. Do not pretend that
         # posting an extra JSON field would enable contextual decoding.
         return QwenStreamingSTT(
-            model=settings.model,
+            model=model,
             base_url=settings.base_url or "",
             chunk_size_seconds=settings.chunk_size_seconds,
             endpoint_silence_seconds=settings.endpoint_silence_seconds,
@@ -31,10 +34,51 @@ def create_stt(settings, language: str, context: str = "", *, telemetry=None):
             language=language,
         )
     return inference.STT(
-        model=settings.model,
+        model=model,
         language=language,
         extra_kwargs=assemblyai_stream_options(language, agent_context=context or None),
     )
+
+
+def create_stt(settings, language: str, context: str = "", *, telemetry=None):
+    """Build the session STT, with a second provider behind it when configured.
+
+    A self-hosted Qwen server going down used to end the interview: the STT
+    stream raised and nothing took over. LiveKit's FallbackAdapter switches to
+    the next provider on the same audio stream instead, and keeps probing the
+    failed one so a recovered Qwen serves the following turns again.
+    """
+    primary = _single_stt(settings.provider, settings.model, settings, language, context, telemetry)
+    fallback_provider = getattr(settings, "fallback_provider", "")
+    if not fallback_provider:
+        return primary
+
+    secondary = _single_stt(
+        fallback_provider, settings.fallback_model, settings, language, context, telemetry
+    )
+    adapter = agent_stt.FallbackAdapter(
+        [primary, secondary],
+        attempt_timeout=settings.fallback_attempt_timeout,
+        retry_interval=settings.fallback_retry_interval,
+    )
+
+    def _on_availability_changed(event) -> None:
+        # The switch costs the start of the utterance in flight: audio already
+        # handed to the failed provider cannot be replayed into the new one.
+        fields = {
+            "phase": "fallback",
+            "stt_provider": getattr(event.stt, "provider", None) or getattr(event.stt, "label", "unknown"),
+            "available": bool(event.available),
+        }
+        logger.warning("STT provider availability changed", extra=fields)
+        if telemetry:
+            try:
+                telemetry(fields)
+            except Exception:
+                logger.warning("STT diagnostic sink failed", exc_info=True)
+
+    adapter.on("stt_availability_changed", _on_availability_changed)
+    return adapter
 
 
 #: With Qwen the final transcript arrives 1.25-1.7 s after VAD end of speech

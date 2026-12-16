@@ -1646,6 +1646,7 @@ async def voice_lab_session(ctx: agents.JobContext) -> None:
             "stt_language": stt_language,
             "stt_provider": stt_settings.provider,
             "stt_model": stt_model,
+            "stt_fallback_provider": stt_settings.fallback_provider or "disabled",
             "tts_provider": tts_provider,
             "tts_language": tts_config.language if tts_config else "auto",
         },
